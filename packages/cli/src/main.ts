@@ -22,6 +22,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "deploy": await commandDeploy(args); return;
     case "logs": await commandLogs(args); return;
     case "rollback": await commandRollback(args); return;
+    case "restart": await commandRestart(args); return;
     case "changes": await commandChanges(args); return;
     case "sync": await commandSync(args); return;
     case "preview": await commandPreview(args); return;
@@ -186,7 +187,8 @@ async function waitForAppliedChange(client: ControlClient, id: string, timeoutMs
     const change = await client.change(id);
     if (change.status === "applied") return;
     if (change.status === "partially_failed" || change.status === "discarded" || change.status === "rejected") {
-      throw new KnotplaneApiError(409, `Change ${id} ${change.status}`);
+      const errors = change.items.flatMap((item) => item.error ? [item.error] : []);
+      throw new KnotplaneApiError(409, `Change ${id} ${change.status}${errors.length > 0 ? `: ${errors.join("; ")}` : ""}`);
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 500));
   }
@@ -227,6 +229,24 @@ async function commandRollback(args: ParsedArgs): Promise<void> {
   const result = await client.rollback(service.id);
   await client.waitForOperation(result.operationId);
   process.stdout.write(`Rolled back ${name}\n`);
+}
+
+async function commandRestart(args: ParsedArgs): Promise<void> {
+  const name = args.positionals[0];
+  if (!name) throw new Error("Usage: knotplane restart <service-name>");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const service = resolveService(state, name, getFlag(args, "environment"), getFlag(args, "project"));
+  const environment = state.environments.find((item) => item.id === service.environmentId);
+  if (!environment) throw new Error(`Service ${name} has no environment`);
+  const change = await client.planChange({ environmentId: environment.id, actions: [{ serviceId: service.id, action: "restart" }] });
+  if (isProtected(environment)) {
+    process.stdout.write(`Staged restart ${change.id}. Review it with knotplane changes show ${change.id}, then approve and apply.\n`);
+    return;
+  }
+  await client.actOnChange(change.id, "apply", change.specHash);
+  await waitForAppliedChange(client, change.id);
+  process.stdout.write(`Restarted ${name}\n`);
 }
 
 async function commandChanges(args: ParsedArgs): Promise<void> {
@@ -520,7 +540,7 @@ async function loadProject(args: ParsedArgs): Promise<ProjectDefinition> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
+  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

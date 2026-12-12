@@ -1,5 +1,5 @@
 import { bindings, privateService } from "@knotplane/sdk";
-import type { ProjectState } from "@knotplane/core";
+import type { ChangeRequest, ProjectState } from "@knotplane/core";
 
 const env = bindings({ DB: "postgresql", CACHE: "valkey" } as const, {
   KNOTPLANE_BINDINGS: JSON.stringify({ DB: "postgresql", CACHE: "valkey" }),
@@ -18,6 +18,9 @@ const privateServices = Object.freeze({
 } as const);
 const digitNamedBackend = privateServices["1backend"];
 void digitNamedBackend;
+
+const restartChange: ChangeRequest = { environmentId: "environment", actions: [{ serviceId: "service", action: "restart" }] };
+void restartChange;
 
 declare const state: ProjectState;
 const memoryLimit: number | undefined = state.services[0]?.limits?.memoryMB;

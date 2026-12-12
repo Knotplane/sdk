@@ -46,11 +46,11 @@ export type Environment = {
 };
 
 export type ChangeStatus = "awaiting_approval" | "validated" | "approved" | "applying" | "applied" | "partially_failed" | "discarded" | "rejected";
-export type ChangeAction = "create" | "update" | "noop" | "retain" | "start" | "stop" | "rollback";
+export type ChangeAction = "create" | "update" | "noop" | "retain" | "start" | "stop" | "rollback" | "restart";
 export type ChangeItem = { kind: "resource" | "service"; name: string; action: ChangeAction; status: string; fields?: string[]; error?: string; operationId?: string };
 export type Change = { id: string; environmentId: string; sourceEnvironmentId?: string; status: ChangeStatus; baseRevision: string; specHash: string; expiresAt: number; items: ChangeItem[] };
 export type ChangeResource = { name: string; type: ResourceType };
 export type ChangeService = { name: string; image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
-export type ChangeRequest = { environmentId: string; sourceEnvironmentId?: string; resources?: ChangeResource[]; services?: ChangeService[]; actions?: Array<{ serviceId: string; action: "start" | "stop" | "rollback" }> };
+export type ChangeRequest = { environmentId: string; sourceEnvironmentId?: string; resources?: ChangeResource[]; services?: ChangeService[]; actions?: Array<{ serviceId: string; action: "start" | "stop" | "rollback" | "restart" }> };
 export type GitConnection = { id: string; serviceId: string; repositoryId: number; repository: string; branch: string; autoDeploy: boolean; previews: boolean; webhookPath: string; lastEvent?: string; lastStatus?: string; lastSha?: string; lastChangeId?: string; lastError?: string };
 export type Operation = { id: string; serviceId?: string; resourceId?: string; state: OperationState; error: string | null };

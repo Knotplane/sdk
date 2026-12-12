@@ -185,6 +185,67 @@ test("deploy applies a cyclic private-service graph as one validated Change in d
   } finally { globalThis.fetch = originalFetch; }
 });
 
+function restartState(protectedEnvironment) {
+  return {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [{ id: "environment", projectId: "project", name: protectedEnvironment ? "production" : "development", protected: protectedEnvironment }],
+    resources: [],
+    services: [{ id: "service", environmentId: "environment", name: "api", desired: "running", state: "running", containerId: "container", lastError: null, operationId: null }]
+  };
+}
+
+test("restart stages a protected service without applying it", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) return Response.json(restartState(true));
+    if (url.pathname.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["restart", "api", "--project", "sample", "--environment", "production", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/changes"]);
+    assert.deepEqual(JSON.parse(calls[1].body), { environmentId: "environment", actions: [{ serviceId: "service", action: "restart" }] });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("restart applies an unprotected service through a Change and waits for completion", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) return Response.json(restartState(false));
+    if (url.pathname.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change/apply")) return Response.json({ id: "change", environmentId: "environment", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change")) return Response.json({ id: "change", environmentId: "environment", status: "applied", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["restart", "api", "--project", "sample", "--environment", "development", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/changes", "/api/v1/changes/change/apply", "/api/v1/changes/change"]);
+    assert.equal(JSON.parse(calls[2].body).specHash, "hash");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("restart reports a terminal Change failure", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/state")) return Response.json(restartState(false));
+    if (path.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (path.endsWith("/changes/change/apply")) return Response.json({ id: "change", environmentId: "environment", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (path.endsWith("/changes/change")) return Response.json({ id: "change", environmentId: "environment", status: "partially_failed", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [{ kind: "service", name: "api", action: "restart", status: "failed", error: "container did not become healthy" }] });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await assert.rejects(main(["restart", "api", "--project", "sample", "--environment", "development", "--url", "http://control.test/api/v1"]), /container did not become healthy/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("service lookup never selects an ambiguous project or environment", () => {
   const state = {
     agentOnline: true,

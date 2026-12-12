@@ -66,11 +66,12 @@ npm run knotplane -- deploy knotplane.config.json
 npm run knotplane -- generate knotplane.config.json --out knotplane.generated.ts
 npm run knotplane -- logs api --project sample --environment production --tail 200
 npm run knotplane -- rollback api --project sample --environment production
+npm run knotplane -- restart api --project sample --environment production
 ```
 
 ## Railway風の運用フロー
 
-管理画面のノード接続と同じ内容を設定ファイルでも宣言できます。`plan` は作成・更新・接続の差分を作り、productionでは `deploy` と `rollback` もまずChangeとして保存します。内容を確認してから承認・反映します。
+管理画面のノード接続と同じ内容を設定ファイルでも宣言できます。`plan` は作成・更新・接続の差分を作り、productionでは `deploy`、`rollback`、`restart` もまずChangeとして保存します。内容を確認してから承認・反映します。developmentの `restart` はChangeを反映し、完了または失敗を確認してから結果を返します。
 
 ```bash
 npm run knotplane -- plan knotplane.config.json
@@ -123,7 +124,7 @@ npm run knotplane -- generate knotplane.config.json --service api --out api.gene
 npm run knotplane -- generate knotplane.config.json --service worker --out worker.generated.ts
 ```
 
-`logs` と `rollback` は、同名サービスが複数Projectまたは複数Environmentにある場合に対象を推測しません。`--project` と `--environment` を併用するか、固有のEnvironment IDを指定します。
+`logs`、`rollback`、`restart` は、同名サービスが複数Projectまたは複数Environmentにある場合に対象を推測しません。`--project` と `--environment` を併用するか、固有のEnvironment IDを指定します。
 
 ```ts
 import { env } from "./knotplane.generated.js";
