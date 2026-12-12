@@ -87,6 +87,23 @@ export class ControlClient {
 export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
 
 export type ServiceClient = { readonly origin: string; fetch(path: string, init?: RequestInit): Promise<Response> };
+const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * Returns the private URL for any web service in this Knotplane environment.
+ * Service names resolve on the environment's private network. This does not
+ * create a Binding or expose credentials.
+ */
+export function privateServiceOrigin(name: string, port: number): string {
+  if (!privateServiceNamePattern.test(name)) throw new Error("Knotplane private service name must be a lowercase DNS label");
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Knotplane private service port must be between 1 and 65535");
+  return `http://${name}.knotplane.internal:${port}`;
+}
+
+/** Creates a safe client for an explicitly named service on this environment's private network. */
+export function privateService(name: string, port: number): ServiceClient {
+  return service(privateServiceOrigin(name, port));
+}
 
 /** Validates a URL supplied by a declared Knotplane service binding. */
 export function serviceOrigin(value: string | undefined, alias = "service"): string {

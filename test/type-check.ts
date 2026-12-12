@@ -1,4 +1,4 @@
-import { bindings } from "@knotplane/sdk";
+import { bindings, privateService } from "@knotplane/sdk";
 import type { ProjectState } from "@knotplane/core";
 
 const env = bindings({ DB: "postgresql", CACHE: "valkey" } as const, {
@@ -11,6 +11,13 @@ const databaseUrl: string = env.DB;
 const cacheUrl: string = env.CACHE;
 void databaseUrl;
 void cacheUrl;
+
+const privateServices = Object.freeze({
+  "1backend": privateService("1backend", 3000),
+  "backend-api": privateService("backend-api", 3000)
+} as const);
+const digitNamedBackend = privateServices["1backend"];
+void digitNamedBackend;
 
 declare const state: ProjectState;
 const memoryLimit: number | undefined = state.services[0]?.limits?.memoryMB;

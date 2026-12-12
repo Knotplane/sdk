@@ -5,7 +5,7 @@ const resourceKeyPattern = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
 const aliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
 const imagePattern = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
 const resourceNamePattern = /^[a-z][a-z0-9-]{0,62}$/;
-const serviceNamePattern = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const serviceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const gitRefPattern = /^(?:[0-9a-f]{7,64}|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$/;
 const gitSubdirectoryPattern = /^(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]{1,160}$/;
@@ -142,29 +142,14 @@ function validateServiceBindings(value: unknown, label: string): Set<string> {
 }
 
 function validateServiceLinks(services: Record<string, unknown>): void {
-  const edges = new Map<string, string[]>();
   for (const [name, raw] of Object.entries(services)) {
     const service = raw as Record<string, unknown>;
-    const links: string[] = [];
     for (const binding of Object.values(service.bindings ?? {})) {
       if (typeof binding !== "object" || !binding || Array.isArray(binding)) continue;
       const target = (binding as Record<string, unknown>).service;
       if (typeof target !== "string") continue;
       const destination = services[target] as Record<string, unknown> | undefined;
       if (!destination || target === name || destination.kind !== "web") throw new Error(`Service ${name} has an invalid service target: ${target}`);
-      links.push(target);
     }
-    edges.set(name, links);
   }
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (name: string): void => {
-    if (visiting.has(name)) throw new Error(`Service bindings contain a cycle at ${name}`);
-    if (visited.has(name)) return;
-    visiting.add(name);
-    for (const target of edges.get(name) ?? []) visit(target);
-    visiting.delete(name);
-    visited.add(name);
-  };
-  for (const name of edges.keys()) visit(name);
 }

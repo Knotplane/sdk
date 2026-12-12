@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { resolveService } from "../packages/cli/dist/main.js";
+import { hasServiceBindingCycle, main, resolveService } from "../packages/cli/dist/main.js";
 
 const workspace = resolve(import.meta.dirname, "..");
 const cli = resolve(workspace, "packages/cli/dist/main.js");
@@ -79,6 +79,110 @@ test("generate emits raw and typed service bindings without adding them to the r
   assert.match(generated, /services = Object\.freeze/);
   assert.match(generated, /"BACKEND": service\(env\["BACKEND"\]\)/);
   assert.doesNotMatch(generated, /"BACKEND": "postgresql"/);
+  assert.match(generated, /privateServices/);
+  assert.match(generated, /privateService\("backend", 3000\)/);
+});
+
+test("generate omits legacy web names that cannot be reached through private DNS", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-legacy-network-"));
+  const config = {
+    name: "legacy",
+    services: {
+      api: { kind: "web", image: "api:local", port: 3000 },
+      "Web API v2": { kind: "web", image: "legacy:local", port: 3000 },
+      bot: { image: "bot:local" }
+    }
+  };
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify(config), "utf8");
+  runCli(directory, "generate", "knotplane.config.json", "--service", "api", "--out", "api.generated.ts");
+  const generated = await readFile(join(directory, "api.generated.ts"), "utf8");
+  assert.doesNotMatch(generated, /Web API v2/);
+  assert.doesNotMatch(generated, /privateServices/);
+});
+
+test("generate keeps DNS-safe inherited-property names as typed private clients", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-private-name-"));
+  const config = {
+    name: "network",
+    services: {
+      api: { kind: "web", image: "api:local", port: 3000 },
+      constructor: { kind: "web", image: "peer:local", port: 4000 }
+    }
+  };
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify(config), "utf8");
+  runCli(directory, "generate", "knotplane.config.json", "--service", "api", "--out", "api.generated.ts");
+  const generated = await readFile(join(directory, "api.generated.ts"), "utf8");
+  assert.match(generated, /"constructor": privateService\("constructor", 4000\)/);
+});
+
+test("generate emits a quoted private client key for a DNS-safe service beginning with a digit", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-private-digit-"));
+  const config = {
+    name: "network",
+    services: {
+      api: { kind: "web", image: "api:local", port: 3000 },
+      "1backend": { kind: "web", image: "peer:local", port: 4000 },
+      "backend-api": { kind: "web", image: "peer:local", port: 5000 }
+    }
+  };
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify(config), "utf8");
+  runCli(directory, "generate", "knotplane.config.json", "--service", "api", "--out", "api.generated.ts");
+  const generated = await readFile(join(directory, "api.generated.ts"), "utf8");
+  assert.match(generated, /"1backend": privateService\("1backend", 4000\)/);
+  assert.match(generated, /"backend-api": privateService\("backend-api", 5000\)/);
+});
+
+test("CLI detects a cyclic service graph so it can stage a single Change", () => {
+  const config = {
+    name: "graph",
+    services: {
+      frontend: { kind: "web", image: "web:local", port: 3000, bindings: { BACKEND: { service: "backend" } } },
+      backend: { kind: "web", image: "api:local", port: 3000, bindings: { FRONTEND: { service: "frontend" } } }
+    }
+  };
+  assert.equal(hasServiceBindingCycle(config), true);
+  assert.equal(hasServiceBindingCycle({ ...config, services: { ...config.services, backend: { ...config.services.backend, bindings: {} } } }), false);
+});
+
+test("deploy applies a cyclic private-service graph as one validated Change in development", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-cycle-deploy-"));
+  const file = join(directory, "knotplane.config.json");
+  await writeFile(file, JSON.stringify({
+    name: "graph",
+    environment: "development",
+    services: {
+      frontend: { kind: "web", image: "web:local", port: 3000, bindings: { BACKEND: { service: "backend" } } },
+      backend: { kind: "web", image: "api:local", port: 4000, bindings: { FRONTEND: { service: "frontend" } } }
+    }
+  }), "utf8");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let stateCalls = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) {
+      stateCalls += 1;
+      return Response.json(stateCalls === 1
+        ? { agentOnline: true, projects: [], environments: [], resources: [], services: [] }
+        : { agentOnline: true, projects: [{ id: "project", name: "graph" }], environments: [], resources: [], services: [] });
+    }
+    if (url.pathname.endsWith("/projects")) return Response.json({ id: "project", name: "graph" });
+    if (url.pathname.endsWith("/environments")) return Response.json({ id: "environment", projectId: "project", name: "development", protected: false });
+    if (url.pathname.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change/apply")) return Response.json({ id: "change", environmentId: "environment", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change")) return Response.json({ id: "change", environmentId: "environment", status: "applied", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["deploy", file, "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/projects", "/api/v1/state", "/api/v1/environments", "/api/v1/changes", "/api/v1/changes/change/apply", "/api/v1/changes/change"]);
+    const plan = JSON.parse(calls[4].body);
+    assert.deepEqual(plan.services.map((service) => service.name), ["backend", "frontend"]);
+    assert.deepEqual(plan.services.find((service) => service.name === "backend").links, { FRONTEND: "frontend" });
+    assert.deepEqual(plan.services.find((service) => service.name === "frontend").links, { BACKEND: "backend" });
+    assert.equal(JSON.parse(calls[5].body).specHash, "hash");
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("service lookup never selects an ambiguous project or environment", () => {

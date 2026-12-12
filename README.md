@@ -158,7 +158,7 @@ await dbClient.execute("select 1");
 }
 ```
 
-`backend` のような接続先名は小文字のDNSラベルで、同じEnvironmentの `web` serviceだけを指定できます。自己参照と循環参照は設定検証で拒否されます。resource bindingは従来どおり文字列で書きます。
+`backend` のような接続先名は小文字のDNSラベルで、同じEnvironmentの `web` serviceだけを指定できます。resource bindingは従来どおり文字列で書きます。相互にBindingを宣言してもよく、CLIは循環がある構成をひとつのChangeとして検証・反映します。
 
 ```ts
 import { env, services } from "./knotplane.generated.js";
@@ -169,6 +169,21 @@ const response = await services.BACKEND.fetch("/users");
 ```
 
 `services.BACKEND.fetch()` は先頭が `/` の相対パスだけを送れます。CookieとAuthorizationヘッダーは引き継がず、宣言した内部service以外へ移動できません。HTTPリダイレクトもエラーとして扱います。
+
+## Private network
+
+同じEnvironmentのweb serviceは、接続線やBindingの有無にかかわらず、サービス名で相互に通信できます。`Binding` はURLを環境変数へ注入して設定の意図を残したい場合に使います。秘密値はこの仕組みでは注入されません。
+
+アプリからサービス名が分かっているときは、`privateService()` を使えます。URLを組み立てるよりも、名前とポートを検証し、相対パスのみを送るClientを得られます。
+
+```ts
+import { privateService } from "@knotplane/sdk";
+
+const backend = privateService("backend", 3000);
+const response = await backend.fetch("/users");
+```
+
+`knotplane generate` は同じ設定内にある他のweb serviceを `privateServices.backend` のような形でも生成します。ここにもBindingや認証情報は含まれません。
 
 `examples/service-graph/` は、PostgreSQLとValkeyを使う既存のcounter backendと、その`/health`を呼ぶfrontendを含む最小構成です。
 

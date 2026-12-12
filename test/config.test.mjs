@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { defineProject, validateProject } from "../packages/config/dist/index.js";
-import { bindings, ControlClient, service, serviceOrigin } from "../packages/sdk/dist/index.js";
+import { bindings, ControlClient, privateService, privateServiceOrigin, service, serviceOrigin } from "../packages/sdk/dist/index.js";
 
 test("defineProject keeps a valid typed configuration", () => {
   const project = defineProject({
@@ -18,6 +18,24 @@ test("configuration refuses unsafe deployment definitions", () => {
   assert.throws(() => validateProject({ name: "sample", services: { api: { image: "bad tag with spaces" } } }));
   assert.throws(() => validateProject({ name: "sample", services: { api: { kind: "web", image: "api:local" } } }));
   assert.throws(() => validateProject({ name: "sample", resources: { DB: { type: "postgresql", name: "UPPER" } }, services: { api: { image: "api:local" } } }));
+});
+
+test("configuration retains legacy service display names while links require a DNS-safe target", () => {
+  assert.doesNotThrow(() => validateProject({
+    name: "legacy",
+    services: {
+      "Web API v2": { kind: "web", image: "api:local", port: 3000 },
+      "worker.process": { image: "worker:local" }
+    }
+  }));
+  assert.throws(() => validateProject({
+    name: "legacy",
+    services: {
+      "Web API v2": { kind: "web", image: "api:local", port: 3000 },
+      client: { kind: "web", image: "client:local", port: 3000, bindings: { API: { service: "Web API v2" } } }
+    }
+  }), /invalid service binding/);
+  assert.throws(() => validateProject(JSON.parse('{"name":"unsafe","services":{"__proto__":{"image":"api:local"}}}')), /Service name/);
 });
 
 test("configuration applies Control Plane constraints before any resource is created", () => {
@@ -59,7 +77,7 @@ test("configuration applies Control Plane constraints before any resource is cre
   }));
 });
 
-test("configuration validates service links while retaining resource bindings", () => {
+test("configuration validates service links while allowing an explicit private service cycle", () => {
   const project = {
     name: "graph",
     resources: { DB: { type: "postgresql" }, CACHE: { type: "valkey" } },
@@ -70,8 +88,32 @@ test("configuration validates service links while retaining resource bindings", 
   };
   assert.doesNotThrow(() => validateProject(project));
   assert.throws(() => validateProject({ ...project, services: { ...project.services, frontend: { ...project.services.frontend, bindings: { BACKEND: { service: "missing" } } } } }), /invalid service target/);
-  assert.throws(() => validateProject({ ...project, services: { ...project.services, backend: { ...project.services.backend, bindings: { FRONTEND: { service: "frontend" } } } } }), /cycle/);
+  assert.doesNotThrow(() => validateProject({ ...project, services: { ...project.services, backend: { ...project.services.backend, bindings: { FRONTEND: { service: "frontend" } } } } }));
   assert.throws(() => validateProject({ ...project, services: { ...project.services, frontend: { ...project.services.frontend, bindings: { BACKEND: { service: "BackEnd" } } } } }), /invalid service binding/);
+});
+
+test("configuration accepts a control-plane DNS name that starts with a digit", () => {
+  assert.doesNotThrow(() => validateProject({
+    name: "graph",
+    services: {
+      "1backend": { kind: "web", image: "api:local", port: 3000 },
+      frontend: { kind: "web", image: "web:local", port: 3000, bindings: { BACKEND: { service: "1backend" } } }
+    }
+  }));
+});
+
+test("private service helper derives a same-environment URL without a binding", async () => {
+  assert.equal(privateServiceOrigin("backend", 3000), "http://backend.knotplane.internal:3000");
+  assert.equal(privateServiceOrigin("1backend", 3000), "http://1backend.knotplane.internal:3000");
+  assert.throws(() => privateServiceOrigin("BackEnd", 3000), /lowercase DNS/);
+  assert.throws(() => privateServiceOrigin("backend", 0), /between 1 and 65535/);
+  const originalFetch = globalThis.fetch;
+  let called = "";
+  globalThis.fetch = async (input) => { called = String(input); return new Response("ok"); };
+  try {
+    await privateService("backend", 3000).fetch("/health");
+    assert.equal(called, "http://backend.knotplane.internal:3000/health");
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("binding runtime validates the manifest and URLs", () => {
