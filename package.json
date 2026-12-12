@@ -1,0 +1,20 @@
+{
+  "name": "knotplane-sdk-workspace",
+  "private": true,
+  "version": "0.0.1",
+  "engines": { "node": ">=24.0.0" },
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "typecheck": "tsc -b --pretty false && tsc --noEmit -p test/tsconfig.json --pretty false",
+    "test": "npm run build && node --test test/cli.test.mjs test/config.test.mjs",
+    "test:pack": "npm run clean && node --test test/pack.test.mjs",
+    "knotplane": "node packages/cli/dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.13",
+    "typescript": "^5.9.3"
+  }
+}

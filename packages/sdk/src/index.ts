@@ -1,0 +1,134 @@
+import { randomUUID } from "node:crypto";
+import { Pool, type PoolConfig } from "pg";
+import { createClient, type RedisClientType } from "redis";
+import type { BindingKind, BindingManifest, BindingValues, GitSource, Operation, ProjectState, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
+
+export type { BindingManifest, BindingValues } from "@knotplane/core";
+
+export class KnotplaneApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.name = "KnotplaneApiError"; this.status = status; }
+}
+
+type SessionStore = { load(): Promise<string | null>; save(value: string | null): Promise<void> };
+type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string };
+
+export class ControlClient {
+  private session: string | null = null;
+  private readonly baseUrl: string;
+  private readonly store?: SessionStore;
+  constructor(baseUrl = process.env.KNOTPLANE_URL ?? "http://127.0.0.1:4310/api/v1", store?: SessionStore) {
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.store = store;
+  }
+  async restoreSession(): Promise<void> { this.session = await this.store?.load() ?? null; }
+  async login(password: string): Promise<void> {
+    const response = await this.request("/login", { method: "POST", body: { password } });
+    if (!response.ok) await this.throwFor(response);
+    const cookies = response.headers.getSetCookie?.() ?? [response.headers.get("set-cookie") ?? ""];
+    const cookie = cookies.map((item) => item.match(/(?:^|,\s*)kp_session=([^;]+)/)?.[1]).find((item): item is string => Boolean(item));
+    if (!cookie) throw new KnotplaneApiError(500, "Control Plane did not issue a session cookie");
+    this.session = `kp_session=${cookie}`;
+    await this.store?.save(this.session);
+  }
+  async logout(): Promise<void> {
+    const response = await this.request("/logout", { method: "POST" });
+    if (!response.ok) await this.throwFor(response);
+    this.session = null;
+    await this.store?.save(null);
+  }
+  async state(): Promise<ProjectState> { return this.json<ProjectState>("/state"); }
+  async createProject(name: string): Promise<{ id: string; name: string }> { return this.json("/projects", { method: "POST", body: { name } }); }
+  async createEnvironment(projectId: string, name: string): Promise<{ id: string; projectId: string; name: string }> { return this.json("/environments", { method: "POST", body: { projectId, name } }); }
+  async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
+  async deployService(environmentId: string, name: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json("/services", { method: "POST", body: { environmentId, name, ...spec }, idempotencyKey: randomUUID() }); }
+  async updateService(serviceId: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/deploy`, { method: "POST", body: spec, idempotencyKey: randomUUID() }); }
+  async rollback(serviceId: string): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rollback`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
+  async operation(id: string): Promise<Operation> { return this.json<Operation>(`/operations/${encodeURIComponent(id)}`); }
+  async logs(serviceId: string, tail = 100): Promise<string> { const result = await this.json<{ logs: string }>(`/services/${encodeURIComponent(serviceId)}/logs?tail=${Math.max(1, Math.min(1000, tail))}`); return result.logs; }
+  async waitForOperation(id: string, timeoutMs = 10 * 60_000): Promise<Operation> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const operation = await this.operation(id);
+      if (operation.state === "succeeded") return operation;
+      if (operation.state === "failed" || operation.state === "cancelled") throw new KnotplaneApiError(409, operation.error ?? `Operation ${operation.state}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    }
+    throw new KnotplaneApiError(408, "Timed out waiting for Knotplane operation");
+  }
+  private async json<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
+    const response = await this.request(path, options);
+    if (!response.ok) await this.throwFor(response);
+    return await response.json() as T;
+  }
+  private async throwFor(response: Response): Promise<never> {
+    const body = await response.json().catch(() => ({ error: "Invalid JSON response" })) as { error?: unknown };
+    throw new KnotplaneApiError(response.status, typeof body.error === "string" ? body.error : `Request failed with ${response.status}`);
+  }
+  private async request(path: string, options: RequestOptions): Promise<Response> {
+    const headers = new Headers({ accept: "application/json" });
+    if (this.session) headers.set("cookie", this.session);
+    if (options.body !== undefined) headers.set("content-type", "application/json");
+    if (options.idempotencyKey) headers.set("idempotency-key", options.idempotencyKey);
+    return fetch(`${this.baseUrl}${path}`, { method: options.method ?? "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+  }
+}
+
+export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; limits?: ServiceLimits };
+
+const postgresPools = new Map<string, Pool>();
+const valkeyClients = new Map<string, RedisClientType>();
+
+export function postgres(url: string, options: PoolConfig = {}): Pool {
+  let pool = postgresPools.get(url);
+  if (!pool) { pool = new Pool({ connectionString: url, ...options }); postgresPools.set(url, pool); }
+  return pool;
+}
+
+export async function valkey(url: string): Promise<RedisClientType> {
+  let client = valkeyClients.get(url);
+  if (!client) {
+    client = createClient({ url, socket: { connectTimeout: 10_000 } });
+    client.on("error", () => undefined);
+    valkeyClients.set(url, client);
+  }
+  if (!client.isOpen) await client.connect();
+  return client;
+}
+
+export async function dispose(): Promise<void> {
+  await Promise.all([...postgresPools.values()].map((pool) => pool.end()));
+  await Promise.all([...valkeyClients.values()].filter((client) => client.isOpen).map((client) => client.close()));
+  postgresPools.clear();
+  valkeyClients.clear();
+}
+
+export function bindings<Manifest extends BindingManifest>(manifest: Manifest, source: Record<string, string | undefined> = process.env): BindingValues<Manifest> {
+  const declared = parseManifest(source.KNOTPLANE_BINDINGS);
+  const values: Record<string, string> = {};
+  for (const [alias, kind] of Object.entries(manifest)) {
+    if (declared[alias] !== kind) throw new Error(`Knotplane binding ${alias} is missing or has the wrong type`);
+    const value = source[alias];
+    if (!value) throw new Error(`Knotplane binding ${alias} has no runtime value`);
+    validateBindingValue(alias, kind, value);
+    values[alias] = value;
+  }
+  return Object.freeze(values) as BindingValues<Manifest>;
+}
+
+function parseManifest(value: string | undefined): Record<string, BindingKind> {
+  if (!value) throw new Error("KNOTPLANE_BINDINGS is not set");
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("manifest must be an object");
+    for (const item of Object.values(parsed as Record<string, unknown>)) if (item !== "postgresql" && item !== "valkey") throw new Error("manifest has an unknown binding type");
+    return parsed as Record<string, BindingKind>;
+  } catch (error) { throw new Error(`Knotplane binding manifest is invalid: ${error instanceof Error ? error.message : "unknown error"}`); }
+}
+
+function validateBindingValue(alias: string, kind: BindingKind, value: string): void {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error(`Knotplane binding ${alias} has an invalid URL`); }
+  if (kind === "postgresql" && (url.protocol !== "postgres:" && url.protocol !== "postgresql:")) throw new Error(`Knotplane binding ${alias} must be a PostgreSQL URL`);
+  if (kind === "valkey" && (url.protocol !== "redis:" && url.protocol !== "rediss:")) throw new Error(`Knotplane binding ${alias} must be a Valkey URL`);
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@knotplane/cli",
+  "version": "0.0.1",
+  "type": "module",
+  "files": ["dist", "bin"],
+  "scripts": { "prepack": "tsc -b" },
+  "bin": { "knotplane": "./bin/knotplane.mjs" },
+  "exports": { ".": { "types": "./dist/main.d.ts", "default": "./dist/main.js" } },
+  "dependencies": {
+    "@knotplane/config": "0.0.1",
+    "@knotplane/core": "0.0.1",
+    "@knotplane/sdk": "0.0.1"
+  }
+}

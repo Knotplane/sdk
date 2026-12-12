@@ -1,0 +1,10 @@
+{
+  "name": "@knotplane/config",
+  "version": "0.0.1",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": { "prepack": "tsc -b" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "types": "./dist/index.d.ts",
+  "dependencies": { "@knotplane/core": "0.0.1" }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "knotplane-demo",
+  "environment": "development",
+  "resources": {
+    "DB": { "type": "postgresql", "name": "db" },
+    "CACHE": { "type": "valkey", "name": "cache" }
+  },
+  "services": {
+    "counter": {
+      "kind": "web",
+      "image": "knotplane-counter:local",
+      "port": 3000,
+      "domains": ["counter.knotplane.localhost"],
+      "bindings": { "DB": "DB", "CACHE": "CACHE" },
+      "variables": { "NODE_ENV": "production" },
+      "limits": { "cpu": 0.5, "memoryMB": 256, "pids": 96 }
+    }
+  }
+}
