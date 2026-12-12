@@ -22,6 +22,12 @@ void digitNamedBackend;
 const restartChange: ChangeRequest = { environmentId: "environment", actions: [{ serviceId: "service", action: "restart" }] };
 void restartChange;
 
+const preDeployProject = {
+  name: "deploy-hooks",
+  services: { api: { kind: "web", image: "api:local", port: 3000, preDeploy: ["node", "migrate.mjs"] } }
+} as const;
+void preDeployProject;
+
 declare const state: ProjectState;
 const memoryLimit: number | undefined = state.services[0]?.limits?.memoryMB;
 void memoryLimit;

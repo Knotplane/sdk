@@ -5,6 +5,28 @@ import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest
 
 export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection } from "@knotplane/core";
 
+/** Metadata only. Backup contents and encryption material never leave the Control Plane. */
+export type BackupJob = {
+  id: string;
+  kind: "backup" | "restore";
+  status: "queued" | "running" | "succeeded" | "failed";
+  projectId: string;
+  environmentId: string;
+  resourceId: string;
+  resourceName: string;
+  createdAt: number;
+  completedAt?: number | null;
+  bytes?: number | null;
+  checksum?: string | null;
+  error?: string | null;
+  backupId?: string | null;
+  targetEnvironmentId?: string | null;
+  targetResourceId?: string | null;
+  targetEnvironmentName?: string | null;
+};
+
+export type ControlState = ProjectState & { backups?: BackupJob[] };
+
 export class KnotplaneApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) { super(message); this.name = "KnotplaneApiError"; this.status = status; }
@@ -37,7 +59,7 @@ export class ControlClient {
     this.session = null;
     await this.store?.save(null);
   }
-  async state(): Promise<ProjectState> { return this.json<ProjectState>("/state"); }
+  async state(): Promise<ControlState> { return this.json<ControlState>("/state"); }
   async createProject(name: string): Promise<{ id: string; name: string }> { return this.json("/projects", { method: "POST", body: { name } }); }
   async createEnvironment(projectId: string, name: string, options: { protected?: boolean } = {}): Promise<Environment> { return this.json("/environments", { method: "POST", body: { projectId, name, ...options } }); }
   async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
@@ -49,6 +71,9 @@ export class ControlClient {
   async actOnChange(id: string, action: "approve" | "reject" | "apply" | "retry" | "discard", specHash: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { specHash }, idempotencyKey: randomUUID() }); }
   async createPreview(sourceEnvironmentId: string, name: string, ttlHours?: number): Promise<{ environment: Environment; change: Change }> { return this.json("/previews", { method: "POST", body: { sourceEnvironmentId, name, ...(ttlHours === undefined ? {} : { ttlHours }) }, idempotencyKey: randomUUID() }); }
   async closePreview(id: string): Promise<Environment> { return this.json(`/previews/${encodeURIComponent(id)}/close`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
+  async createBackup(resourceId: string): Promise<BackupJob> { return this.json("/backups", { method: "POST", body: { resourceId }, idempotencyKey: randomUUID() }); }
+  async backup(id: string): Promise<BackupJob> { return this.json(`/backups/${encodeURIComponent(id)}`); }
+  async restoreBackup(id: string, environmentName: string): Promise<BackupJob> { return this.json(`/backups/${encodeURIComponent(id)}/restore`, { method: "POST", body: { environmentName }, idempotencyKey: randomUUID() }); }
   async createGitConnection(input: { serviceId: string; repositoryId: number; branch: string; secret: string; autoDeploy: boolean; previews: boolean }): Promise<GitConnection> { return this.json("/git/connections", { method: "POST", body: input, idempotencyKey: randomUUID() }); }
   async disconnectGitConnection(id: string): Promise<void> {
     const response = await this.request(`/git/connections/${encodeURIComponent(id)}/disconnect`, { method: "POST", body: {}, idempotencyKey: randomUUID() });
@@ -65,6 +90,16 @@ export class ControlClient {
       await new Promise<void>((resolve) => setTimeout(resolve, 500));
     }
     throw new KnotplaneApiError(408, "Timed out waiting for Knotplane operation");
+  }
+  async waitForBackup(id: string, timeoutMs = 10 * 60_000): Promise<BackupJob> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const backup = await this.backup(id);
+      if (backup.status === "succeeded") return backup;
+      if (backup.status === "failed") throw new KnotplaneApiError(409, backup.error ?? `${backup.kind} failed`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    }
+    throw new KnotplaneApiError(408, "Timed out waiting for Knotplane backup job");
   }
   private async json<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     const response = await this.request(path, options);
@@ -84,7 +119,7 @@ export class ControlClient {
   }
 }
 
-export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
+export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
 
 export type ServiceClient = { readonly origin: string; fetch(path: string, init?: RequestInit): Promise<Response> };
 const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

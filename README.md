@@ -47,6 +47,18 @@ CLIを実行する前にも `npm run build` を実行します。`knotplane` の
 
 `image` と `git` はサービスごとに一方を指定します。`web` は `port` を必須とし、`bot` は公開ポートを持ちません。Binding の左側はアプリ内の環境変数名、右側はこの設定の Resource 名です。
 
+デプロイ前に1つだけargv形式のコマンドを実行する場合は、`preDeploy` を使えます。シェル文字列ではないため、`&&` や展開は行われません。
+
+```json
+"preDeploy": ["node", "scripts/migrate.mjs"]
+```
+
+実行ファイルを含む1〜64個の引数だけを指定できます。各引数は空でなく1024文字までで、改行とNULは使えません。サービスを更新するとき、`preDeploy` を省略すると既存の設定は維持されます。明示的な空配列で解除できます。
+
+```json
+"preDeploy": []
+```
+
 `DATABASE_URL` や `REDIS_URL` のような名前を使う場合も同じです。設定は接続の形だけを宣言し、実際の接続URLやパスワードはKnotplaneが実行時に注入します。
 
 ```json
@@ -67,6 +79,9 @@ npm run knotplane -- generate knotplane.config.json --out knotplane.generated.ts
 npm run knotplane -- logs api --project sample --environment production --tail 200
 npm run knotplane -- rollback api --project sample --environment production
 npm run knotplane -- restart api --project sample --environment production
+npm run knotplane -- backup db --project sample --environment production
+npm run knotplane -- backups --project sample --environment production
+npm run knotplane -- restore <backup-id> --environment recovery-2026-12
 ```
 
 ## Railway風の運用フロー
@@ -98,6 +113,20 @@ printf '%s' "$KNOTPLANE_GITHUB_WEBHOOK_SECRET" | \
 ```
 
 `git link` の出力にある `webhookPath` をGitHubのWebhook URLに加えます。KnotplaneはRepository ID、対象branch、署名、delivery IDを検証します。forkのPRと署名なしのイベントは反映しません。
+
+## PostgreSQL backup と復元
+
+`backup` は指定したPostgreSQL Resourceの暗号化された論理スナップショットをControl Planeへ作成し、完了まで待ちます。バックアップ内容、DB資格情報、暗号鍵はCLIの出力やセッションファイルに入りません。
+
+```bash
+npm run knotplane -- backup db --project sample --environment production
+npm run knotplane -- backups --project sample --environment production
+npm run knotplane -- restore <backup-id> --environment recovery-2026-12
+```
+
+`restore` は既存のEnvironmentを上書きできません。指定した新しい非production Environmentに、新規のPostgreSQL Resourceとして復元します。元のResource、稼働中のアプリ、Bindingは変更しません。`--json` を付けると、ジョブの時刻、状態、サイズ、チェックサムなどのメタデータだけを取得できます。
+
+この初期機能は特定時点の論理バックアップです。WAL archiveを使う時点復旧と、外部から持ち込んだアーカイブの復元は含みません。
 
 CLI はセッション Cookie を `~/.config/knotplane/session.json` に 0600 で保存します。`KNOTPLANE_SESSION_FILE` または `XDG_CONFIG_HOME` を指定すると保存先を変更できます。Control Plane が別の URL のときは `KNOTPLANE_URL` または `--url` を指定します。
 

@@ -77,6 +77,22 @@ test("configuration applies Control Plane constraints before any resource is cre
   }));
 });
 
+test("configuration validates one pre-deploy argv without allowing shell-shaped input", () => {
+  const base = { name: "sample", services: { api: { kind: "web", image: "api:local", port: 3000, preDeploy: ["node", "scripts/migrate.mjs"] } } };
+  assert.doesNotThrow(() => validateProject(base));
+  assert.doesNotThrow(() => validateProject({ ...base, services: { api: { ...base.services.api, preDeploy: [] } } }));
+  const invalid = [
+    { ...base, services: { api: { ...base.services.api, preDeploy: ["   "] } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: [["node", "nested-array-is-not-an-argv"]] } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: ["node", ""] } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: ["sh\n-c", "echo unsafe"] } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: ["node", "x".repeat(1025)] } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: Array.from({ length: 65 }, () => "node") } } },
+    { ...base, services: { api: { ...base.services.api, preDeploy: ["node", "x".repeat(8192)] } } }
+  ];
+  for (const project of invalid) assert.throws(() => validateProject(project), /preDeploy/);
+});
+
 test("configuration validates service links while allowing an explicit private service cycle", () => {
   const project = {
     name: "graph",
@@ -208,6 +224,24 @@ test("disconnectGitConnection accepts Knotplane's successful empty response", as
   };
   try {
     await new ControlClient("http://control.test/api/v1").disconnectGitConnection("connection");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("service updates preserve omitted preDeploy and forward an explicit empty argv to clear it", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options) => {
+    calls.push({ path: new URL(String(input)).pathname, body: options?.body });
+    return Response.json({ serviceId: "service", operationId: "operation" });
+  };
+  try {
+    const client = new ControlClient("http://control.test/api/v1");
+    await client.updateService("service", { image: "api:local" });
+    await client.updateService("service", { image: "api:local", preDeploy: [] });
+    assert.equal(Object.hasOwn(JSON.parse(calls[0].body), "preDeploy"), false);
+    assert.deepEqual(JSON.parse(calls[1].body).preDeploy, []);
   } finally {
     globalThis.fetch = originalFetch;
   }

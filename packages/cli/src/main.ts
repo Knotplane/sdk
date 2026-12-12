@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { validateProject } from "@knotplane/config";
 import type { ChangeRequest, Environment, ProjectDefinition, ProjectState } from "@knotplane/core";
-import { ControlClient, KnotplaneApiError, type ServiceDeployment } from "@knotplane/sdk";
+import { ControlClient, KnotplaneApiError, type ControlState, type ServiceDeployment } from "@knotplane/sdk";
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
 type SessionFile = { url: string; cookie: string };
@@ -23,6 +23,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "logs": await commandLogs(args); return;
     case "rollback": await commandRollback(args); return;
     case "restart": await commandRestart(args); return;
+    case "backup": await commandBackup(args); return;
+    case "backups": await commandBackups(args); return;
+    case "restore": await commandRestore(args); return;
     case "changes": await commandChanges(args); return;
     case "sync": await commandSync(args); return;
     case "preview": await commandPreview(args); return;
@@ -249,6 +252,61 @@ async function commandRestart(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Restarted ${name}\n`);
 }
 
+async function commandBackup(args: ParsedArgs): Promise<void> {
+  const name = args.positionals[0];
+  if (!name) throw new Error("Usage: knotplane backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json]");
+  const client = await clientFor(args);
+  const resource = resolvePostgreSQLResource(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+  const completed = await client.waitForBackup((await client.createBackup(resource.id)).id);
+  if (hasFlag(args, "json")) {
+    process.stdout.write(JSON.stringify(completed, null, 2) + "\n");
+    return;
+  }
+  process.stdout.write(`Created backup ${completed.id} for ${resource.name}${completed.bytes === undefined || completed.bytes === null ? "" : ` (${formatBytes(completed.bytes)})`}\n`);
+}
+
+async function commandBackups(args: ParsedArgs): Promise<void> {
+  const client = await clientFor(args);
+  const state = await client.state();
+  const environmentIds = selectedEnvironmentIds(state, getFlag(args, "environment"), getFlag(args, "project"));
+  const jobs = filterBackups(state.backups ?? [], environmentIds);
+  if (hasFlag(args, "json")) {
+    process.stdout.write(JSON.stringify(jobs, null, 2) + "\n");
+    return;
+  }
+  if (jobs.length === 0) {
+    process.stdout.write("No backup jobs found.\n");
+    return;
+  }
+  for (const job of jobs) {
+    const size = job.bytes === undefined || job.bytes === null ? "-" : formatBytes(job.bytes);
+    const target = job.kind === "restore" && job.targetEnvironmentName ? ` → ${job.targetEnvironmentName}` : "";
+    process.stdout.write(`${job.id}  ${job.kind}  ${job.status}  ${job.resourceName}${target}  ${size}\n`);
+  }
+}
+
+async function commandRestore(args: ParsedArgs): Promise<void> {
+  const id = args.positionals[0];
+  const environmentName = getFlag(args, "environment");
+  if (!id || !environmentName) throw new Error("Usage: knotplane restore <backup-id> --environment <new-environment-name> [--json]");
+  if (!/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/.test(environmentName) || /^(production|prod)$/i.test(environmentName)) {
+    throw new Error("--environment must name a new non-production environment");
+  }
+  const client = await clientFor(args);
+  const backup = await client.backup(id);
+  if (backup.kind !== "backup" || backup.status !== "succeeded") throw new Error("Only a completed PostgreSQL backup can be restored");
+  const state = await client.state();
+  if (state.environments.some((environment) => environment.projectId === backup.projectId && environment.name === environmentName && !environment.closedAt)) {
+    throw new Error(`Environment already exists: ${environmentName}`);
+  }
+  const completed = await client.waitForBackup((await client.restoreBackup(backup.id, environmentName)).id);
+  if (hasFlag(args, "json")) {
+    process.stdout.write(JSON.stringify(completed, null, 2) + "\n");
+    return;
+  }
+  process.stdout.write(`Restored ${backup.resourceName} into new environment ${environmentName}\n`);
+}
+
 async function commandChanges(args: ParsedArgs): Promise<void> {
   const action = args.positionals[0] ?? "list";
   const client = await clientFor(args);
@@ -392,7 +450,7 @@ function serviceDeployment(definition: ProjectDefinition["services"][string], re
   const bindings = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, resourceName]) => [alias, resourceIds.get(resourceName) ?? fail(`Unknown resource ${resourceName}`)]));
   const links = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service]));
   const variables = definition.variables === undefined ? undefined : Object.fromEntries(Object.entries(definition.variables).map(([name, value]) => [name, resolveEnvironmentReference(value)]));
-  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), bindings, links, limits: definition.limits };
+  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), ...(definition.preDeploy === undefined ? {} : { preDeploy: definition.preDeploy }), bindings, links, limits: definition.limits };
 }
 
 function configChange(config: ProjectDefinition, environmentId: string): ChangeRequest {
@@ -406,6 +464,7 @@ function configChange(config: ProjectDefinition, environmentId: string): ChangeR
     port: service.port,
     domains: service.domains,
     ...(service.variables === undefined ? {} : { variables: Object.fromEntries(Object.entries(service.variables).map(([key, value]) => [key, resolveEnvironmentReference(value)])) }),
+    ...(service.preDeploy === undefined ? {} : { preDeploy: service.preDeploy }),
     bindings: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, logicalName]) => [alias, resourceNames.get(logicalName) ?? fail(`Unknown resource ${logicalName}`)])),
     links: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service])),
     limits: service.limits
@@ -494,6 +553,46 @@ export function resolveService(state: ProjectState, name: string, environmentSel
   return candidates[0] as ProjectState["services"][number];
 }
 
+export function resolvePostgreSQLResource(state: ProjectState, name: string, environmentSelector: string | undefined, projectSelector: string | undefined): ProjectState["resources"][number] {
+  if (!serviceNamePattern.test(name)) throw new Error("Resource name must be 1 to 80 safe characters");
+  let environments = state.environments;
+  if (projectSelector) {
+    const projects = state.projects.filter((item) => item.id === projectSelector || item.name === projectSelector);
+    if (projects.length === 0) throw new Error(`Project not found: ${projectSelector}`);
+    if (projects.length > 1) throw new Error(`Project selector is ambiguous: ${projectSelector}`);
+    environments = environments.filter((item) => item.projectId === projects[0]?.id);
+  }
+  if (environmentSelector) {
+    environments = environments.filter((item) => item.id === environmentSelector || item.name === environmentSelector);
+    if (environments.length === 0) throw new Error(`Environment not found: ${environmentSelector}`);
+  }
+  const environmentIds = new Set(environments.map((item) => item.id));
+  const candidates = state.resources.filter((item) => item.name === name && item.type === "postgresql" && environmentIds.has(item.environmentId));
+  if (candidates.length === 0) throw new Error(`PostgreSQL resource not found: ${name}`);
+  if (candidates.length > 1) throw new Error(`PostgreSQL resource ${name} is ambiguous. Pass --project and --environment, or an environment ID.`);
+  return candidates[0] as ProjectState["resources"][number];
+}
+
+function selectedEnvironmentIds(state: ControlState, environmentSelector: string | undefined, projectSelector: string | undefined): Set<string> | null {
+  if (environmentSelector) return new Set([selectEnvironment(state, environmentSelector, projectSelector).id]);
+  if (!projectSelector) return null;
+  const projects = state.projects.filter((item) => item.id === projectSelector || item.name === projectSelector);
+  if (projects.length === 0) throw new Error(`Project not found: ${projectSelector}`);
+  if (projects.length > 1) throw new Error(`Project selector is ambiguous: ${projectSelector}`);
+  return new Set(state.environments.filter((item) => item.projectId === projects[0]?.id).map((item) => item.id));
+}
+
+export function filterBackups<Backup extends { environmentId: string; targetEnvironmentId?: string | null }>(backups: Backup[], environmentIds: Set<string> | null): Backup[] {
+  return backups.filter((job) => environmentIds === null || environmentIds.has(job.environmentId) || (job.targetEnvironmentId !== undefined && job.targetEnvironmentId !== null && environmentIds.has(job.targetEnvironmentId)));
+}
+
+function formatBytes(value: number): string {
+  if (!Number.isSafeInteger(value) || value < 0) return "-";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 function selectConfigService(config: ProjectDefinition, selector: string | undefined): ProjectDefinition["services"][string] {
   const entries = Object.entries(config.services);
   if (selector) {
@@ -540,7 +639,7 @@ async function loadProject(args: ParsedArgs): Promise<ProjectDefinition> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
+  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

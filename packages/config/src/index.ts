@@ -80,6 +80,7 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
   const bindings = validateResourceBindings(service.bindings, `Service ${name} bindings`, resources);
   const links = validateServiceBindings(service.bindings, `Service ${name} bindings`);
   const variables = validateEnvironmentMap(service.variables, `Service ${name} variables`, undefined, false);
+  validatePreDeploy(service.preDeploy, name);
   if (bindings.has(reservedBindingManifest) || variables.has(reservedBindingManifest)) throw new Error(`Service ${name} cannot set ${reservedBindingManifest}`);
   for (const alias of [...bindings, ...links]) if (variables.has(alias)) throw new Error(`Service ${name} cannot reuse ${alias} as both variable and binding`);
   if (service.limits !== undefined) {
@@ -90,6 +91,22 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
     if (limits.memoryMB !== undefined && (!Number.isInteger(limits.memoryMB) || (limits.memoryMB as number) < 16 || (limits.memoryMB as number) > 1_048_576)) throw new Error(`Service ${name} has an invalid memoryMB limit`);
     if (limits.pids !== undefined && (!Number.isInteger(limits.pids) || (limits.pids as number) < 16 || (limits.pids as number) > 1_000_000)) throw new Error(`Service ${name} has an invalid pids limit`);
   }
+}
+
+function validatePreDeploy(value: unknown, serviceName: string): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 64 || value.some((argument) => typeof argument !== "string")) {
+    throw new Error(`Service ${serviceName} preDeploy must be an argv array with at most 64 entries`);
+  }
+  if (value.length === 0) return;
+  let total = 0;
+  for (const argument of value) {
+    const text = argument as string;
+    if (text.length === 0 || text.length > 1_024 || text.includes("\0") || text.includes("\n") || text.includes("\r")) throw new Error(`Service ${serviceName} preDeploy contains an invalid argv value`);
+    total += text.length;
+  }
+  if (!(value[0] as string).trim()) throw new Error(`Service ${serviceName} preDeploy command needs an executable`);
+  if (total > 8_192) throw new Error(`Service ${serviceName} preDeploy is too large`);
 }
 
 function defaultResourceName(key: string): string { return key.toLowerCase().replaceAll("_", "-"); }

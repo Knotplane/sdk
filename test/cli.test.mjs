@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { hasServiceBindingCycle, main, resolveService } from "../packages/cli/dist/main.js";
+import { filterBackups, hasServiceBindingCycle, main, resolvePostgreSQLResource, resolveService } from "../packages/cli/dist/main.js";
 
 const workspace = resolve(import.meta.dirname, "..");
 const cli = resolve(workspace, "packages/cli/dist/main.js");
@@ -152,7 +152,7 @@ test("deploy applies a cyclic private-service graph as one validated Change in d
     environment: "development",
     services: {
       frontend: { kind: "web", image: "web:local", port: 3000, bindings: { BACKEND: { service: "backend" } } },
-      backend: { kind: "web", image: "api:local", port: 4000, bindings: { FRONTEND: { service: "frontend" } } }
+      backend: { kind: "web", image: "api:local", port: 4000, preDeploy: [], bindings: { FRONTEND: { service: "frontend" } } }
     }
   }), "utf8");
   const originalFetch = globalThis.fetch;
@@ -180,8 +180,40 @@ test("deploy applies a cyclic private-service graph as one validated Change in d
     const plan = JSON.parse(calls[4].body);
     assert.deepEqual(plan.services.map((service) => service.name), ["backend", "frontend"]);
     assert.deepEqual(plan.services.find((service) => service.name === "backend").links, { FRONTEND: "frontend" });
+    assert.deepEqual(plan.services.find((service) => service.name === "backend").preDeploy, []);
     assert.deepEqual(plan.services.find((service) => service.name === "frontend").links, { BACKEND: "backend" });
     assert.equal(JSON.parse(calls[5].body).specHash, "hash");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("deploy and plan forward validated preDeploy argv without a shell string", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-predeploy-"));
+  const file = join(directory, "knotplane.config.json");
+  await writeFile(file, JSON.stringify({
+    name: "hooks",
+    environment: "development",
+    services: { api: { kind: "web", image: "api:local", port: 3000, preDeploy: [] } }
+  }), "utf8");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let stateCalls = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) {
+      stateCalls += 1;
+      return Response.json({ agentOnline: true, projects: stateCalls > 1 ? [{ id: "project", name: "hooks" }] : [], environments: stateCalls > 2 ? [{ id: "environment", projectId: "project", name: "development", protected: false }] : [], resources: [], services: [] });
+    }
+    if (url.pathname.endsWith("/projects")) return Response.json({ id: "project", name: "hooks" });
+    if (url.pathname.endsWith("/environments")) return Response.json({ id: "environment", projectId: "project", name: "development", protected: false });
+    if (url.pathname.endsWith("/services")) return Response.json({ serviceId: "service", operationId: "operation" });
+    if (url.pathname.endsWith("/operations/operation")) return Response.json({ id: "operation", serviceId: "service", state: "succeeded", error: null });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["deploy", file, "--url", "http://control.test/api/v1"]);
+    const deployment = calls.find((call) => call.path.endsWith("/services"));
+    assert.deepEqual(JSON.parse(deployment.body).preDeploy, []);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -244,6 +276,100 @@ test("restart reports a terminal Change failure", async () => {
   try {
     await assert.rejects(main(["restart", "api", "--project", "sample", "--environment", "development", "--url", "http://control.test/api/v1"]), /container did not become healthy/);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+function backupState(options = {}) {
+  return {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [{ id: "environment", projectId: "project", name: "development", protected: false }],
+    resources: [{ id: "database", environmentId: "environment", name: "db", type: "postgresql", state: "running", lastError: null }],
+    services: [],
+    backups: [],
+    ...options
+  };
+}
+
+const completedBackup = { id: "backup", kind: "backup", status: "succeeded", projectId: "project", environmentId: "environment", resourceId: "database", resourceName: "db", createdAt: 1, completedAt: 2, bytes: 1536, checksum: "checksum" };
+
+test("backup resolves one PostgreSQL resource, submits no contents, and waits for completion", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) return Response.json(backupState());
+    if (url.pathname.endsWith("/backups")) return Response.json({ ...completedBackup, status: "queued" }, { status: 202 });
+    if (url.pathname.endsWith("/backups/backup")) return Response.json(completedBackup);
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["backup", "db", "--project", "sample", "--environment", "development", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/backups", "/api/v1/backups/backup"]);
+    assert.deepEqual(JSON.parse(calls[1].body), { resourceId: "database" });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("backup rejects an ambiguous or non-PostgreSQL resource before any job is created", () => {
+  const state = backupState({
+    environments: [{ id: "one", projectId: "project", name: "development" }, { id: "two", projectId: "project", name: "staging" }],
+    resources: [
+      { id: "one-db", environmentId: "one", name: "db", type: "postgresql", state: "running", lastError: null },
+      { id: "two-db", environmentId: "two", name: "db", type: "postgresql", state: "running", lastError: null },
+      { id: "cache", environmentId: "one", name: "cache", type: "valkey", state: "running", lastError: null }
+    ]
+  });
+  assert.throws(() => resolvePostgreSQLResource(state, "db", undefined, "sample"), /ambiguous/);
+  assert.throws(() => resolvePostgreSQLResource(state, "cache", "development", "sample"), /PostgreSQL resource not found/);
+  assert.equal(resolvePostgreSQLResource(state, "db", "staging", "sample").id, "two-db");
+});
+
+test("restore only targets a brand-new non-production environment and waits for its terminal job", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const restore = { id: "restore", kind: "restore", status: "succeeded", projectId: "project", environmentId: "environment", resourceId: "database", resourceName: "db", createdAt: 3, completedAt: 4, backupId: "backup", targetEnvironmentName: "recovered" };
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/backups/backup")) return Response.json(completedBackup);
+    if (url.pathname.endsWith("/state")) return Response.json(backupState());
+    if (url.pathname.endsWith("/backups/backup/restore")) return Response.json({ ...restore, status: "queued" }, { status: 202 });
+    if (url.pathname.endsWith("/backups/restore")) return Response.json(restore);
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["restore", "backup", "--environment", "recovered", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/backups/backup", "/api/v1/state", "/api/v1/backups/backup/restore", "/api/v1/backups/restore"]);
+    assert.deepEqual(JSON.parse(calls[2].body), { environmentName: "recovered" });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("restore refuses an existing or production environment before creating a job", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    calls += 1;
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/backups/backup")) return Response.json(completedBackup);
+    if (path.endsWith("/state")) return Response.json(backupState({ environments: [{ id: "existing", projectId: "project", name: "recovered" }] }));
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await assert.rejects(main(["restore", "backup", "--environment", "recovered", "--url", "http://control.test/api/v1"]), /already exists/);
+    assert.equal(calls, 2);
+    await assert.rejects(main(["restore", "backup", "--environment", "production", "--url", "http://control.test/api/v1"]), /non-production/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("backups lists source and restore-destination history while excluding unrelated environments", async () => {
+  const jobs = [
+    completedBackup,
+    { ...completedBackup, id: "restore", kind: "restore", targetEnvironmentId: "recovered", targetEnvironmentName: "recovered" },
+    { ...completedBackup, id: "other", environmentId: "other-env", resourceName: "other" }
+  ];
+  assert.deepEqual(filterBackups(jobs, new Set(["environment"])).map((job) => job.id), ["backup", "restore"]);
+  assert.deepEqual(filterBackups(jobs, new Set(["recovered"])).map((job) => job.id), ["restore"]);
+  assert.deepEqual(filterBackups(jobs, new Set(["other-env"])).map((job) => job.id), ["other"]);
 });
 
 test("service lookup never selects an ambiguous project or environment", () => {
