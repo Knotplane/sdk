@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { defineProject, validateProject } from "../packages/config/dist/index.js";
-import { bindings, ControlClient } from "../packages/sdk/dist/index.js";
+import { bindings, ControlClient, service, serviceOrigin } from "../packages/sdk/dist/index.js";
 
 test("defineProject keeps a valid typed configuration", () => {
   const project = defineProject({
@@ -59,6 +59,21 @@ test("configuration applies Control Plane constraints before any resource is cre
   }));
 });
 
+test("configuration validates service links while retaining resource bindings", () => {
+  const project = {
+    name: "graph",
+    resources: { DB: { type: "postgresql" }, CACHE: { type: "valkey" } },
+    services: {
+      backend: { kind: "web", image: "api:local", port: 3000, bindings: { DB: "DB", CACHE: "CACHE" } },
+      frontend: { kind: "web", image: "web:local", port: 3000, bindings: { BACKEND: { service: "backend" } } }
+    }
+  };
+  assert.doesNotThrow(() => validateProject(project));
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, frontend: { ...project.services.frontend, bindings: { BACKEND: { service: "missing" } } } } }), /invalid service target/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, backend: { ...project.services.backend, bindings: { FRONTEND: { service: "frontend" } } } } }), /cycle/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, frontend: { ...project.services.frontend, bindings: { BACKEND: { service: "BackEnd" } } } } }), /invalid service binding/);
+});
+
 test("binding runtime validates the manifest and URLs", () => {
   const env = bindings({ DB: "postgresql", CACHE: "valkey" }, {
     KNOTPLANE_BINDINGS: JSON.stringify({ DB: "postgresql", CACHE: "valkey" }),
@@ -67,6 +82,31 @@ test("binding runtime validates the manifest and URLs", () => {
   });
   assert.equal(env.DB.startsWith("postgresql://"), true);
   assert.throws(() => bindings({ DB: "postgresql" }, { KNOTPLANE_BINDINGS: "{}", DB: "postgresql://db/app" }));
+});
+
+test("service helper only calls the declared internal service with a relative path", async () => {
+  assert.equal(serviceOrigin("http://backend.knotplane.internal:3000", "BACKEND"), "http://backend.knotplane.internal:3000");
+  assert.throws(() => serviceOrigin("https://example.com", "BACKEND"), /internal HTTP/);
+  assert.throws(() => serviceOrigin("http://backend.knotplane.internal:3000/private", "BACKEND"), /internal HTTP/);
+  const originalFetch = globalThis.fetch;
+  let called = "";
+  globalThis.fetch = async (input, init) => {
+    called = String(input);
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), null);
+    assert.equal(headers.get("cookie"), null);
+    assert.equal(init?.credentials, "omit");
+    assert.equal(init?.redirect, "error");
+    return new Response("ok");
+  };
+  try {
+    await service("http://backend.knotplane.internal:3000").fetch("/users", { headers: { authorization: "no", cookie: "no" }, redirect: "follow" });
+    assert.equal(called, "http://backend.knotplane.internal:3000/users");
+    await assert.rejects(service("http://backend.knotplane.internal:3000").fetch("https://example.com"), /relative path/);
+    await assert.rejects(service("http://backend.knotplane.internal:3000").fetch("//example.com"), /relative path/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("logout accepts a successful empty response and clears the stored session", async () => {
@@ -85,6 +125,47 @@ test("logout accepts a successful empty response and clears the stored session",
     await client.restoreSession();
     await client.logout();
     assert.deepEqual(saved, [null]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("ControlClient sends staged deployment, preview, and Git requests to the P1 API", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options) => {
+    calls.push({ input: String(input), method: options?.method, body: options?.body });
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/previews")) return Response.json({ environment: { id: "preview", projectId: "project", name: "pr-1", preview: true }, change: { id: "change", environmentId: "preview", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] } });
+    if (path.includes("/git/connections")) return Response.json({ id: "connection", serviceId: "service", repositoryId: 1, repository: "owner/repo", branch: "main", autoDeploy: true, previews: true, webhookPath: "/webhook" });
+    return Response.json({ id: "change", environmentId: "environment", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+  };
+  const client = new ControlClient("http://control.test/api/v1");
+  try {
+    await client.planChange({ environmentId: "environment", resources: [{ name: "db", type: "postgresql" }] });
+    await client.actOnChange("change", "approve", "hash");
+    await client.createPreview("environment", "pr-1", 24);
+    await client.createGitConnection({ serviceId: "service", repositoryId: 1, branch: "main", secret: "never-logged", autoDeploy: true, previews: true });
+    await client.disconnectGitConnection("connection");
+    assert.deepEqual(calls.map((call) => new URL(call.input).pathname), [
+      "/api/v1/changes", "/api/v1/changes/change/approve", "/api/v1/previews", "/api/v1/git/connections", "/api/v1/git/connections/connection/disconnect"
+    ]);
+    assert.equal(JSON.parse(calls[1].body).specHash, "hash");
+    assert.equal(JSON.parse(calls[2].body).ttlHours, 24);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("disconnectGitConnection accepts Knotplane's successful empty response", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, options) => {
+    assert.match(String(input), /\/git\/connections\/connection\/disconnect$/);
+    assert.equal(options?.method, "POST");
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await new ControlClient("http://control.test/api/v1").disconnectGitConnection("connection");
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -5,6 +5,7 @@ const resourceKeyPattern = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
 const aliasPattern = /^[A-Z][A-Z0-9_]{0,62}$/;
 const imagePattern = /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
 const resourceNamePattern = /^[a-z][a-z0-9-]{0,62}$/;
+const serviceNamePattern = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const gitRefPattern = /^(?:[0-9a-f]{7,64}|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$/;
 const gitSubdirectoryPattern = /^(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]{1,160}$/;
@@ -38,10 +39,12 @@ export function validateProject(value: unknown): asserts value is ProjectDefinit
     if (normalizedResourceNames.has(resolvedName)) throw new Error(`Resource platform name is duplicated: ${resolvedName}`);
     normalizedResourceNames.add(resolvedName);
   }
-  for (const [name, definition] of Object.entries(project.services as Record<string, unknown>)) {
+  const services = project.services as Record<string, unknown>;
+  for (const [name, definition] of Object.entries(services)) {
     validateName(name, "Service name");
     validateService(name, definition, new Set(Object.keys(resources)));
   }
+  validateServiceLinks(services);
 }
 
 function validateName(value: unknown, label: string): asserts value is string {
@@ -74,10 +77,11 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
   } else if (service.port !== undefined || service.domains !== undefined) {
     throw new Error(`Bot service ${name} cannot define port or domains`);
   }
-  const bindings = validateEnvironmentMap(service.bindings, `Service ${name} bindings`, resources, true);
+  const bindings = validateResourceBindings(service.bindings, `Service ${name} bindings`, resources);
+  const links = validateServiceBindings(service.bindings, `Service ${name} bindings`);
   const variables = validateEnvironmentMap(service.variables, `Service ${name} variables`, undefined, false);
   if (bindings.has(reservedBindingManifest) || variables.has(reservedBindingManifest)) throw new Error(`Service ${name} cannot set ${reservedBindingManifest}`);
-  for (const alias of bindings) if (variables.has(alias)) throw new Error(`Service ${name} cannot reuse ${alias} as both variable and binding`);
+  for (const alias of [...bindings, ...links]) if (variables.has(alias)) throw new Error(`Service ${name} cannot reuse ${alias} as both variable and binding`);
   if (service.limits !== undefined) {
     if (!service.limits || typeof service.limits !== "object" || Array.isArray(service.limits)) throw new Error(`Service ${name} limits must be an object`);
     const limits = service.limits as Record<string, unknown>;
@@ -109,4 +113,58 @@ function validateEnvironmentMap(value: unknown, label: string, resources: Set<st
     aliases.add(alias);
   }
   return aliases;
+}
+
+function validateResourceBindings(value: unknown, label: string, resources: Set<string>): Set<string> {
+  if (value === undefined) return new Set();
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
+  const aliases = new Set<string>();
+  for (const [alias, item] of Object.entries(value)) {
+    if (!aliasPattern.test(alias) || typeof item !== "string" || !resources.has(item)) {
+      if (typeof item === "object" && item !== null && !Array.isArray(item) && Object.keys(item).length === 1 && typeof (item as Record<string, unknown>).service === "string") continue;
+      throw new Error(`${label} contains an invalid entry`);
+    }
+    aliases.add(alias);
+  }
+  return aliases;
+}
+
+function validateServiceBindings(value: unknown, label: string): Set<string> {
+  if (value === undefined) return new Set();
+  const aliases = new Set<string>();
+  for (const [alias, item] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof item !== "object" || !item || Array.isArray(item)) continue;
+    const target = item as Record<string, unknown>;
+    if (!aliasPattern.test(alias) || Object.keys(target).length !== 1 || typeof target.service !== "string" || !serviceNamePattern.test(target.service)) throw new Error(`${label} contains an invalid service binding`);
+    aliases.add(alias);
+  }
+  return aliases;
+}
+
+function validateServiceLinks(services: Record<string, unknown>): void {
+  const edges = new Map<string, string[]>();
+  for (const [name, raw] of Object.entries(services)) {
+    const service = raw as Record<string, unknown>;
+    const links: string[] = [];
+    for (const binding of Object.values(service.bindings ?? {})) {
+      if (typeof binding !== "object" || !binding || Array.isArray(binding)) continue;
+      const target = (binding as Record<string, unknown>).service;
+      if (typeof target !== "string") continue;
+      const destination = services[target] as Record<string, unknown> | undefined;
+      if (!destination || target === name || destination.kind !== "web") throw new Error(`Service ${name} has an invalid service target: ${target}`);
+      links.push(target);
+    }
+    edges.set(name, links);
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (name: string): void => {
+    if (visiting.has(name)) throw new Error(`Service bindings contain a cycle at ${name}`);
+    if (visited.has(name)) return;
+    visiting.add(name);
+    for (const target of edges.get(name) ?? []) visit(target);
+    visiting.delete(name);
+    visited.add(name);
+  };
+  for (const name of edges.keys()) visit(name);
 }

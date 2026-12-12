@@ -4,3 +4,4 @@ dist/
 .knotplane/
 knotplane.config.json
 !examples/knotplane.config.json
+!examples/service-graph/knotplane.config.json

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { validateProject } from "@knotplane/config";
-import type { ProjectDefinition, ProjectState } from "@knotplane/core";
+import type { ChangeRequest, Environment, ProjectDefinition, ProjectState } from "@knotplane/core";
 import { ControlClient, KnotplaneApiError, type ServiceDeployment } from "@knotplane/sdk";
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
@@ -18,9 +18,15 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "login": await commandLogin(args); return;
     case "logout": await commandLogout(args); return;
     case "state": await commandState(args); return;
+    case "plan": await commandPlan(args); return;
     case "deploy": await commandDeploy(args); return;
     case "logs": await commandLogs(args); return;
     case "rollback": await commandRollback(args); return;
+    case "changes": await commandChanges(args); return;
+    case "sync": await commandSync(args); return;
+    case "preview": await commandPreview(args); return;
+    case "close": await commandClose(args); return;
+    case "git": await commandGit(args); return;
     case "generate": await commandGenerate(args); return;
     case "help": case undefined: printHelp(); return;
     default: throw new Error(`Unknown command: ${args.command}`);
@@ -137,6 +143,11 @@ async function commandDeploy(args: ParsedArgs): Promise<void> {
   const project = await ensureProject(client, state, config.name);
   const current = await client.state();
   const environment = await ensureEnvironment(client, current, project.id, config.environment ?? "production");
+  if (isProtected(environment)) {
+    const change = await client.planChange(configChange(config, environment.id));
+    process.stdout.write(`Staged ${change.id}. Review it with knotplane changes show ${change.id}, then approve and apply.\n`);
+    return;
+  }
   let refreshed = await client.state();
   const resourceIds = new Map<string, string>();
   for (const [name, resource] of Object.entries(config.resources ?? {})) {
@@ -152,7 +163,7 @@ async function commandDeploy(args: ParsedArgs): Promise<void> {
     if (existing.type !== resource.type) throw new Error(`Resource ${name} has type ${existing.type}, expected ${resource.type}`);
     resourceIds.set(name, existing.id);
   }
-  for (const [name, definition] of Object.entries(config.services)) {
+  for (const [name, definition] of orderedServiceEntries(config)) {
     const spec = serviceDeployment(definition, resourceIds);
     const existing = refreshed.services.find((item) => item.environmentId === environment.id && item.name === name);
     const result = existing ? await client.updateService(existing.id, spec) : await client.deployService(environment.id, name, spec);
@@ -160,6 +171,16 @@ async function commandDeploy(args: ParsedArgs): Promise<void> {
     process.stdout.write(`Deployed ${name}\n`);
     refreshed = await client.state();
   }
+}
+
+async function commandPlan(args: ParsedArgs): Promise<void> {
+  const config = await loadProject(args);
+  preflightEnvironmentReferences(config);
+  const client = await clientFor(args);
+  const state = await client.state();
+  const project = await ensureProject(client, state, config.name);
+  const environment = await ensureEnvironment(client, await client.state(), project.id, config.environment ?? "production");
+  process.stdout.write(JSON.stringify(await client.planChange(configChange(config, environment.id)), null, 2) + "\n");
 }
 
 async function commandLogs(args: ParsedArgs): Promise<void> {
@@ -177,9 +198,86 @@ async function commandRollback(args: ParsedArgs): Promise<void> {
   const client = await clientFor(args);
   const state = await client.state();
   const service = resolveService(state, name, getFlag(args, "environment"), getFlag(args, "project"));
+  const environment = state.environments.find((item) => item.id === service.environmentId);
+  if (environment && isProtected(environment)) {
+    const change = await client.planChange({ environmentId: environment.id, actions: [{ serviceId: service.id, action: "rollback" }] });
+    process.stdout.write(`Staged rollback ${change.id}.\n`);
+    return;
+  }
   const result = await client.rollback(service.id);
   await client.waitForOperation(result.operationId);
   process.stdout.write(`Rolled back ${name}\n`);
+}
+
+async function commandChanges(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0] ?? "list";
+  const client = await clientFor(args);
+  if (action === "list") {
+    process.stdout.write(JSON.stringify((await client.state()).changes ?? [], null, 2) + "\n");
+    return;
+  }
+  const id = args.positionals[1];
+  if (!id) throw new Error(`Usage: knotplane changes ${action} <change-id>`);
+  if (action === "show") { process.stdout.write(JSON.stringify(await client.change(id), null, 2) + "\n"); return; }
+  if (!(["approve", "reject", "apply", "retry", "discard"] as string[]).includes(action)) throw new Error(`Unknown change action: ${action}`);
+  const change = await client.change(id);
+  process.stdout.write(JSON.stringify(await client.actOnChange(id, action as "approve" | "reject" | "apply" | "retry" | "discard", change.specHash), null, 2) + "\n");
+}
+
+async function commandSync(args: ParsedArgs): Promise<void> {
+  const sourceSelector = getFlag(args, "from");
+  const targetSelector = getFlag(args, "to");
+  if (!sourceSelector || !targetSelector) throw new Error("Usage: knotplane sync --from <environment> --to <environment>");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const projectSelector = getFlag(args, "project");
+  const source = selectEnvironment(state, sourceSelector, projectSelector);
+  const target = selectEnvironment(state, targetSelector, projectSelector);
+  if (source.projectId !== target.projectId) throw new Error("Source and target environments must belong to the same project");
+  process.stdout.write(JSON.stringify(await client.planChange({ environmentId: target.id, sourceEnvironmentId: source.id }), null, 2) + "\n");
+}
+
+async function commandPreview(args: ParsedArgs): Promise<void> {
+  const sourceSelector = getFlag(args, "from");
+  const name = getFlag(args, "name");
+  if (!sourceSelector || !name) throw new Error("Usage: knotplane preview --from <environment> --name <preview-name> [--ttl-hours 24]");
+  const client = await clientFor(args);
+  const source = selectEnvironment(await client.state(), sourceSelector, getFlag(args, "project"));
+  const ttl = getFlag(args, "ttl-hours");
+  const ttlHours = ttl === undefined ? undefined : Number(ttl);
+  if (ttlHours !== undefined && (!Number.isFinite(ttlHours) || ttlHours <= 0)) throw new Error("--ttl-hours must be a positive number");
+  process.stdout.write(JSON.stringify(await client.createPreview(source.id, name, ttlHours), null, 2) + "\n");
+}
+
+async function commandClose(args: ParsedArgs): Promise<void> {
+  const previewId = args.positionals[0];
+  if (!previewId) throw new Error("Usage: knotplane close <preview-environment-id>");
+  const client = await clientFor(args);
+  process.stdout.write(JSON.stringify(await client.closePreview(previewId), null, 2) + "\n");
+}
+
+async function commandGit(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0];
+  const client = await clientFor(args);
+  if (action === "list") { process.stdout.write(JSON.stringify((await client.state()).gitConnections ?? [], null, 2) + "\n"); return; }
+  if (action === "unlink") {
+    const id = args.positionals[1];
+    if (!id) throw new Error("Usage: knotplane git unlink <connection-id>");
+    await client.disconnectGitConnection(id);
+    process.stdout.write("Git connection removed.\n");
+    return;
+  }
+  if (action !== "link") throw new Error("Usage: knotplane git link <service> --repository-id <id> --branch <branch> --secret-stdin [--auto-deploy] [--previews]");
+  const name = args.positionals[1];
+  const repositoryId = Number(getFlag(args, "repository-id"));
+  const branch = getFlag(args, "branch");
+  if (!name || !Number.isSafeInteger(repositoryId) || repositoryId < 1 || !branch) throw new Error("A service, positive --repository-id and --branch are required");
+  if (!hasFlag(args, "secret-stdin")) throw new Error("Pass the webhook secret with --secret-stdin so it is not stored in shell history");
+  const secret = await readPasswordFromStdin();
+  if (!secret) throw new Error("GitHub webhook secret is required");
+  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+  const connection = await client.createGitConnection({ serviceId: service.id, repositoryId, branch, secret, autoDeploy: hasFlag(args, "auto-deploy"), previews: hasFlag(args, "previews") });
+  process.stdout.write(JSON.stringify(connection, null, 2) + "\n");
 }
 
 async function commandGenerate(args: ParsedArgs): Promise<void> {
@@ -187,18 +285,35 @@ async function commandGenerate(args: ParsedArgs): Promise<void> {
   const output = resolve(process.cwd(), getFlag(args, "out") ?? "knotplane.generated.ts");
   const service = selectConfigService(config, getFlag(args, "service"));
   const resources = config.resources ?? {};
+  const resourceBindings = Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string");
+  const serviceBindings = Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]);
   const lines = [
     "// Generated by knotplane generate. Do not edit.",
-    "import { bindings } from \"@knotplane/sdk\";",
+    serviceBindings.length > 0 ? "import { bindings, service, serviceOrigin } from \"@knotplane/sdk\";" : "import { bindings } from \"@knotplane/sdk\";",
     "",
-    "export const env = bindings({"
+    serviceBindings.length > 0 ? "const resourceEnv = bindings({" : "export const env = bindings({"
   ];
-  for (const [alias, resourceName] of Object.entries(service.bindings ?? {}).sort(([left], [right]) => left.localeCompare(right))) {
+  for (const [alias, resourceName] of resourceBindings.sort(([left], [right]) => left.localeCompare(right))) {
     const resource = resourceName ? resources[resourceName] : undefined;
     if (!resource) throw new Error(`Binding ${alias} does not resolve to a resource`);
     lines.push(`  ${JSON.stringify(alias)}: ${JSON.stringify(resource.type)},`);
   }
   lines.push("} as const);");
+  if (serviceBindings.length > 0) {
+    lines.push("");
+    lines.push("export const env = Object.freeze({");
+    lines.push("  ...resourceEnv,");
+    for (const [alias] of serviceBindings.sort(([left], [right]) => left.localeCompare(right))) {
+      lines.push(`  ${JSON.stringify(alias)}: serviceOrigin(process.env[${JSON.stringify(alias)}], ${JSON.stringify(alias)}),`);
+    }
+    lines.push("} as const);");
+    lines.push("");
+    lines.push("export const services = Object.freeze({");
+    for (const [alias] of serviceBindings.sort(([left], [right]) => left.localeCompare(right))) {
+      lines.push(`  ${JSON.stringify(alias)}: service(env[${JSON.stringify(alias)}]),`);
+    }
+    lines.push("} as const);");
+  }
   await writeFile(output, lines.join("\n") + "\n", { encoding: "utf8", mode: 0o644 });
   process.stdout.write(`Generated ${output}\n`);
 }
@@ -212,9 +327,61 @@ async function ensureEnvironment(client: ControlClient, state: ProjectState, pro
 }
 
 function serviceDeployment(definition: ProjectDefinition["services"][string], resourceIds: Map<string, string>): ServiceDeployment {
-  const bindings = Object.fromEntries(Object.entries(definition.bindings ?? {}).map(([alias, resourceName]) => [alias, resourceIds.get(resourceName) ?? fail(`Unknown resource ${resourceName}`)]));
-  const variables = Object.fromEntries(Object.entries(definition.variables ?? {}).map(([name, value]) => [name, resolveEnvironmentReference(value)]));
-  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, variables, bindings, limits: definition.limits };
+  const bindings = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, resourceName]) => [alias, resourceIds.get(resourceName) ?? fail(`Unknown resource ${resourceName}`)]));
+  const links = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service]));
+  const variables = definition.variables === undefined ? undefined : Object.fromEntries(Object.entries(definition.variables).map(([name, value]) => [name, resolveEnvironmentReference(value)]));
+  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), bindings, links, limits: definition.limits };
+}
+
+function configChange(config: ProjectDefinition, environmentId: string): ChangeRequest {
+  const resources = Object.entries(config.resources ?? {}).map(([logicalName, resource]) => ({ name: resource.name ?? defaultResourceName(logicalName), type: resource.type }));
+  const resourceNames = new Map(Object.entries(config.resources ?? {}).map(([logicalName, resource]) => [logicalName, resource.name ?? defaultResourceName(logicalName)]));
+  const services = orderedServiceEntries(config).map(([name, service]) => ({
+    name,
+    image: service.image,
+    git: service.git,
+    kind: service.kind ?? "bot",
+    port: service.port,
+    domains: service.domains,
+    ...(service.variables === undefined ? {} : { variables: Object.fromEntries(Object.entries(service.variables).map(([key, value]) => [key, resolveEnvironmentReference(value)])) }),
+    bindings: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, logicalName]) => [alias, resourceNames.get(logicalName) ?? fail(`Unknown resource ${logicalName}`)])),
+    links: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service])),
+    limits: service.limits
+  }));
+  return { environmentId, resources, services };
+}
+
+function orderedServiceEntries(config: ProjectDefinition): Array<[string, ProjectDefinition["services"][string]]> {
+  const entries = Object.entries(config.services);
+  const byName = new Map(entries);
+  const output: Array<[string, ProjectDefinition["services"][string]]> = [];
+  const visited = new Set<string>();
+  const visit = (name: string): void => {
+    if (visited.has(name)) return;
+    const service = byName.get(name);
+    if (!service) throw new Error(`Unknown linked service ${name}`);
+    visited.add(name);
+    for (const item of Object.values(service.bindings ?? {})) if (typeof item === "object" && item !== null && "service" in item) visit(item.service);
+    output.push([name, service]);
+  };
+  for (const [name] of entries) visit(name);
+  return output;
+}
+
+function isProtected(environment: Environment): boolean { return environment.protected === true || /^(production|prod)$/i.test(environment.name); }
+
+function selectEnvironment(state: ProjectState, selector: string, projectSelector?: string): Environment {
+  let environments = state.environments;
+  if (projectSelector) {
+    const projects = state.projects.filter((item) => item.id === projectSelector || item.name === projectSelector);
+    if (projects.length === 0) throw new Error(`Project not found: ${projectSelector}`);
+    if (projects.length > 1) throw new Error(`Project selector is ambiguous: ${projectSelector}`);
+    environments = environments.filter((item) => item.projectId === projects[0]?.id);
+  }
+  const matches = environments.filter((item) => item.id === selector || item.name === selector);
+  if (matches.length === 0) throw new Error(`Environment not found: ${selector}`);
+  if (matches.length > 1) throw new Error(`Environment ${selector} is ambiguous. Use its ID.`);
+  return matches[0] as Environment;
 }
 
 function defaultResourceName(logicalName: string): string {
@@ -291,7 +458,7 @@ async function loadProject(args: ParsedArgs): Promise<ProjectDefinition> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
+  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

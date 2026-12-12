@@ -47,6 +47,16 @@ CLIを実行する前にも `npm run build` を実行します。`knotplane` の
 
 `image` と `git` はサービスごとに一方を指定します。`web` は `port` を必須とし、`bot` は公開ポートを持ちません。Binding の左側はアプリ内の環境変数名、右側はこの設定の Resource 名です。
 
+`DATABASE_URL` や `REDIS_URL` のような名前を使う場合も同じです。設定は接続の形だけを宣言し、実際の接続URLやパスワードはKnotplaneが実行時に注入します。
+
+```json
+"resources": { "db": { "type": "postgresql" }, "cache": { "type": "valkey" } },
+"services": {
+  "api": { "kind": "web", "image": "my-api:local", "port": 3000,
+    "bindings": { "DATABASE_URL": "db", "REDIS_URL": "cache" } }
+}
+```
+
 ## CLI
 
 ```bash
@@ -57,6 +67,36 @@ npm run knotplane -- generate knotplane.config.json --out knotplane.generated.ts
 npm run knotplane -- logs api --project sample --environment production --tail 200
 npm run knotplane -- rollback api --project sample --environment production
 ```
+
+## Railway風の運用フロー
+
+管理画面のノード接続と同じ内容を設定ファイルでも宣言できます。`plan` は作成・更新・接続の差分を作り、productionでは `deploy` と `rollback` もまずChangeとして保存します。内容を確認してから承認・反映します。
+
+```bash
+npm run knotplane -- plan knotplane.config.json
+npm run knotplane -- deploy knotplane.config.json
+npm run knotplane -- changes list
+npm run knotplane -- changes approve <change-id>
+npm run knotplane -- changes apply <change-id>
+```
+
+環境の複製はデータ、ドメイン、Secret値を引き継がず、構成とBindingだけを差分として作ります。
+
+```bash
+npm run knotplane -- sync --from staging --to production
+npm run knotplane -- preview --from staging --name pr-42 --ttl-hours 24
+npm run knotplane -- close <preview-environment-id>
+```
+
+GitHubを結び付けると、指定ブランチへのpushを同じ確認手順で本番へ反映できます。Webhookのsecretは標準入力で渡します。`--auto-deploy` を付けると署名済みpushを承認済みChangeとして反映し、`--previews` は同一リポジトリのPRごとにPreview環境を作ります。
+
+```bash
+printf '%s' "$KNOTPLANE_GITHUB_WEBHOOK_SECRET" | \
+  npm run knotplane -- git link api --project sample --environment production \
+  --repository-id 123456 --branch main --secret-stdin --auto-deploy --previews
+```
+
+`git link` の出力にある `webhookPath` をGitHubのWebhook URLに加えます。KnotplaneはRepository ID、対象branch、署名、delivery IDを検証します。forkのPRと署名なしのイベントは反映しません。
 
 CLI はセッション Cookie を `~/.config/knotplane/session.json` に 0600 で保存します。`KNOTPLANE_SESSION_FILE` または `XDG_CONFIG_HOME` を指定すると保存先を変更できます。Control Plane が別の URL のときは `KNOTPLANE_URL` または `--url` を指定します。
 
@@ -100,6 +140,44 @@ await dbClient.execute("select 1");
 ```
 
 `postgres()` と `valkey()` は URL ごとに接続を再利用します。プロセス終了時やテスト終了時には `dispose()` を呼びます。
+
+## FrontendからBackendへつなぐ
+
+`bindings` の値を `{ "service": "backend" }` にすると、同じEnvironmentのweb serviceを論理名で接続できます。IPアドレス、公開ドメイン、認証情報は設定しません。Knotplaneは実行時に内部URLを `BACKEND` へ注入します。
+
+```json
+"services": {
+  "backend": {
+    "kind": "web", "image": "my-backend:local", "port": 3000,
+    "bindings": { "DB": "DB", "CACHE": "CACHE" }
+  },
+  "frontend": {
+    "kind": "web", "image": "my-frontend:local", "port": 3000,
+    "bindings": { "BACKEND": { "service": "backend" } }
+  }
+}
+```
+
+`backend` のような接続先名は小文字のDNSラベルで、同じEnvironmentの `web` serviceだけを指定できます。自己参照と循環参照は設定検証で拒否されます。resource bindingは従来どおり文字列で書きます。
+
+```ts
+import { env, services } from "./knotplane.generated.js";
+
+// http://backend.knotplane.internal:3000 のような内部URL
+console.log(env.BACKEND);
+const response = await services.BACKEND.fetch("/users");
+```
+
+`services.BACKEND.fetch()` は先頭が `/` の相対パスだけを送れます。CookieとAuthorizationヘッダーは引き継がず、宣言した内部service以外へ移動できません。HTTPリダイレクトもエラーとして扱います。
+
+`examples/service-graph/` は、PostgreSQLとValkeyを使う既存のcounter backendと、その`/health`を呼ぶfrontendを含む最小構成です。
+
+```bash
+npm run knotplane -- generate examples/service-graph/knotplane.config.json --service frontend \
+  --out examples/service-graph/frontend/knotplane.generated.ts
+docker build --file examples/service-graph/frontend/Dockerfile --tag knotplane-frontend:local .
+npm run knotplane -- deploy examples/service-graph/knotplane.config.json
+```
 
 ## Examples: PostgreSQL と Valkey のカウンター
 

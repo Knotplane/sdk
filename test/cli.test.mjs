@@ -35,6 +35,9 @@ test("CLI init creates a runnable nginx fixture and generate writes exact aliase
 test("tracked CLI bin wrapper dispatches help", () => {
   const output = execFileSync(process.execPath, [trackedBin, "help"], { cwd: workspace, encoding: "utf8" });
   assert.match(output, /Knotplane CLI/);
+  assert.match(output, /changes/);
+  assert.match(output, /git link/);
+  assert.match(output, /sync --from environment --to environment \[--project name-or-id\]/);
 });
 
 test("generate requires a service selector for multi-service configurations", async () => {
@@ -55,6 +58,27 @@ test("generate requires a service selector for multi-service configurations", as
   const generated = await readFile(join(directory, "worker.generated.ts"), "utf8");
   assert.match(generated, /"CACHE": "valkey"/);
   assert.doesNotMatch(generated, /"DB":/);
+});
+
+test("generate emits raw and typed service bindings without adding them to the resource manifest", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-links-"));
+  const config = {
+    name: "graph",
+    resources: { DB: { type: "postgresql" } },
+    services: {
+      backend: { kind: "web", image: "api:local", port: 3000, bindings: { DB: "DB" } },
+      frontend: { kind: "web", image: "web:local", port: 3000, bindings: { DB: "DB", BACKEND: { service: "backend" } } }
+    }
+  };
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify(config), "utf8");
+  runCli(directory, "generate", "knotplane.config.json", "--service", "frontend", "--out", "frontend.generated.ts");
+  const generated = await readFile(join(directory, "frontend.generated.ts"), "utf8");
+  assert.match(generated, /env = Object\.freeze/);
+  assert.match(generated, /"DB": "postgresql"/);
+  assert.match(generated, /"BACKEND": serviceOrigin/);
+  assert.match(generated, /services = Object\.freeze/);
+  assert.match(generated, /"BACKEND": service\(env\["BACKEND"\]\)/);
+  assert.doesNotMatch(generated, /"BACKEND": "postgresql"/);
 });
 
 test("service lookup never selects an ambiguous project or environment", () => {

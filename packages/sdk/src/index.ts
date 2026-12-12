@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
 import { createClient, type RedisClientType } from "redis";
-import type { BindingKind, BindingManifest, BindingValues, GitSource, Operation, ProjectState, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
+import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, GitSource, Operation, ProjectState, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
 
-export type { BindingManifest, BindingValues } from "@knotplane/core";
+export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection } from "@knotplane/core";
 
 export class KnotplaneApiError extends Error {
   readonly status: number;
@@ -39,11 +39,21 @@ export class ControlClient {
   }
   async state(): Promise<ProjectState> { return this.json<ProjectState>("/state"); }
   async createProject(name: string): Promise<{ id: string; name: string }> { return this.json("/projects", { method: "POST", body: { name } }); }
-  async createEnvironment(projectId: string, name: string): Promise<{ id: string; projectId: string; name: string }> { return this.json("/environments", { method: "POST", body: { projectId, name } }); }
+  async createEnvironment(projectId: string, name: string, options: { protected?: boolean } = {}): Promise<Environment> { return this.json("/environments", { method: "POST", body: { projectId, name, ...options } }); }
   async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
   async deployService(environmentId: string, name: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json("/services", { method: "POST", body: { environmentId, name, ...spec }, idempotencyKey: randomUUID() }); }
   async updateService(serviceId: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/deploy`, { method: "POST", body: spec, idempotencyKey: randomUUID() }); }
   async rollback(serviceId: string): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rollback`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
+  async planChange(change: ChangeRequest): Promise<Change> { return this.json("/changes", { method: "POST", body: change, idempotencyKey: randomUUID() }); }
+  async change(id: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}`); }
+  async actOnChange(id: string, action: "approve" | "reject" | "apply" | "retry" | "discard", specHash: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { specHash }, idempotencyKey: randomUUID() }); }
+  async createPreview(sourceEnvironmentId: string, name: string, ttlHours?: number): Promise<{ environment: Environment; change: Change }> { return this.json("/previews", { method: "POST", body: { sourceEnvironmentId, name, ...(ttlHours === undefined ? {} : { ttlHours }) }, idempotencyKey: randomUUID() }); }
+  async closePreview(id: string): Promise<Environment> { return this.json(`/previews/${encodeURIComponent(id)}/close`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
+  async createGitConnection(input: { serviceId: string; repositoryId: number; branch: string; secret: string; autoDeploy: boolean; previews: boolean }): Promise<GitConnection> { return this.json("/git/connections", { method: "POST", body: input, idempotencyKey: randomUUID() }); }
+  async disconnectGitConnection(id: string): Promise<void> {
+    const response = await this.request(`/git/connections/${encodeURIComponent(id)}/disconnect`, { method: "POST", body: {}, idempotencyKey: randomUUID() });
+    if (!response.ok) await this.throwFor(response);
+  }
   async operation(id: string): Promise<Operation> { return this.json<Operation>(`/operations/${encodeURIComponent(id)}`); }
   async logs(serviceId: string, tail = 100): Promise<string> { const result = await this.json<{ logs: string }>(`/services/${encodeURIComponent(serviceId)}/logs?tail=${Math.max(1, Math.min(1000, tail))}`); return result.logs; }
   async waitForOperation(id: string, timeoutMs = 10 * 60_000): Promise<Operation> {
@@ -74,7 +84,37 @@ export class ControlClient {
   }
 }
 
-export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; limits?: ServiceLimits };
+export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
+
+export type ServiceClient = { readonly origin: string; fetch(path: string, init?: RequestInit): Promise<Response> };
+
+/** Validates a URL supplied by a declared Knotplane service binding. */
+export function serviceOrigin(value: string | undefined, alias = "service"): string {
+  if (!value) throw new Error(`Knotplane service binding ${alias} has no runtime value`);
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error(`Knotplane service binding ${alias} has an invalid URL`); }
+  if (url.protocol !== "http:" || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.knotplane\.internal$/.test(url.hostname) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error(`Knotplane service binding ${alias} must be an internal HTTP service URL`);
+  }
+  return url.origin;
+}
+
+/** Fetches only relative paths on an already-declared internal service origin. */
+export function service(origin: string): ServiceClient {
+  const safeOrigin = serviceOrigin(origin);
+  return Object.freeze({
+    origin: safeOrigin,
+    async fetch(path: string, init: RequestInit = {}): Promise<Response> {
+      if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) throw new Error("Knotplane service fetch requires a relative path beginning with /");
+      const destination = new URL(path, safeOrigin);
+      if (destination.origin !== safeOrigin) throw new Error("Knotplane service fetch cannot leave the declared service");
+      const headers = new Headers(init.headers);
+      headers.delete("authorization");
+      headers.delete("cookie");
+      return fetch(destination, { ...init, headers, credentials: "omit", redirect: "error" });
+    }
+  });
+}
 
 const postgresPools = new Map<string, Pool>();
 const valkeyClients = new Map<string, RedisClientType>();
@@ -104,6 +144,7 @@ export async function dispose(): Promise<void> {
 }
 
 export function bindings<Manifest extends BindingManifest>(manifest: Manifest, source: Record<string, string | undefined> = process.env): BindingValues<Manifest> {
+  if (Object.keys(manifest).length === 0) return Object.freeze({}) as BindingValues<Manifest>;
   const declared = parseManifest(source.KNOTPLANE_BINDINGS);
   const values: Record<string, string> = {};
   for (const [alias, kind] of Object.entries(manifest)) {

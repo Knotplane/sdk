@@ -1,0 +1,23 @@
+{
+  "name": "knotplane-service-graph",
+  "environment": "development",
+  "resources": {
+    "DB": { "type": "postgresql", "name": "db" },
+    "CACHE": { "type": "valkey", "name": "cache" }
+  },
+  "services": {
+    "backend": {
+      "kind": "web",
+      "image": "knotplane-counter:local",
+      "port": 3000,
+      "bindings": { "DB": "DB", "CACHE": "CACHE" }
+    },
+    "frontend": {
+      "kind": "web",
+      "image": "knotplane-frontend:local",
+      "port": 3000,
+      "domains": ["frontend.knotplane.localhost"],
+      "bindings": { "BACKEND": { "service": "backend" } }
+    }
+  }
+}
