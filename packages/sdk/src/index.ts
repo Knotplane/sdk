@@ -35,6 +35,67 @@ export class KnotplaneApiError extends Error {
 type SessionStore = { load(): Promise<string | null>; save(value: string | null): Promise<void> };
 type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string };
 
+/** The public domains exposed by the P1D–P2 platform gateway. */
+export type PlatformDomain =
+  | "groups" | "grants"
+  | "databases" | "documents" | "buckets" | "sites" | "snapshots"
+  | "queues" | "cron" | "mail" | "actors" | "workflows" | "templates"
+  | "policies" | "pitr" | "alerts"
+  | "workers" | "sessions" | "functions" | "usage" | "bindings"
+  | "scale" | "plugins" | "mcp";
+
+export type PlatformApproval = { id: string; specHash: string; expiresAt: number };
+export type PlatformApprovalRequired = { approvalRequired: true; approval: PlatformApproval };
+export type PlatformRequest = Record<string, unknown> & { environmentId: string; groupId?: string };
+export type PlatformResult<T> = T | PlatformApprovalRequired;
+export type PlatformCapability = {
+  token: string;
+  audience: string;
+  environmentId: string;
+  groupId: string;
+};
+
+export type PlatformScope = { environmentId: string; groupId?: string };
+export type PlatformDomainClient = {
+  call<T = unknown>(action: string, input?: Record<string, unknown>): Promise<PlatformResult<T>>;
+  approve<T = unknown>(action: string, approval: PlatformApproval): Promise<T>;
+};
+
+/** Typed named entry points mirror the Platform resource families. */
+export type PlatformApi = {
+  scope: PlatformScope;
+  groups: PlatformDomainClient; grants: PlatformDomainClient;
+  databases: PlatformDomainClient; documents: PlatformDomainClient; buckets: PlatformDomainClient; sites: PlatformDomainClient; snapshots: PlatformDomainClient;
+  queues: PlatformDomainClient; cron: PlatformDomainClient; mail: PlatformDomainClient; actors: PlatformDomainClient; workflows: PlatformDomainClient; templates: PlatformDomainClient;
+  policies: PlatformDomainClient; pitr: PlatformDomainClient; alerts: PlatformDomainClient;
+  workers: PlatformDomainClient; sessions: PlatformDomainClient; functions: PlatformDomainClient; usage: PlatformDomainClient; bindings: PlatformDomainClient;
+  scale: PlatformDomainClient; plugins: PlatformDomainClient; mcp: PlatformDomainClient;
+};
+
+export type PlatformGroup = { id: string; environmentId: string; name: string; expiresAt: number | null; pinned: boolean; state: "active" | "deleting" | "deleted"; createdAt: number };
+export type PlatformGrant = { id: string; groupId: string; environmentId: string; audience: string; operations: string[]; expiresAt: number };
+
+/**
+ * A capability-scoped client for code running inside an application. It never
+ * carries or falls back to an owner session cookie.
+ */
+export class PlatformCapabilityClient {
+  readonly baseUrl: string;
+  readonly capability: PlatformCapability;
+  constructor(baseUrl: string, capability: PlatformCapability) {
+    this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.capability = capability;
+  }
+  async call<T = unknown>(domain: PlatformDomain, action: string, input: Omit<PlatformRequest, "environmentId" | "groupId" | "audience"> = {}): Promise<T> {
+    return platformFetch<T>(this.baseUrl, domain, action, {
+      ...input,
+      environmentId: this.capability.environmentId,
+      groupId: this.capability.groupId,
+      audience: this.capability.audience,
+    }, this.capability.token);
+  }
+}
+
 export class ControlClient {
   private session: string | null = null;
   private readonly baseUrl: string;
@@ -101,6 +162,63 @@ export class ControlClient {
     }
     throw new KnotplaneApiError(408, "Timed out waiting for Knotplane backup job");
   }
+  /** Calls a management-scoped Platform endpoint. Mutating protected environments
+   * return an approval record that must be submitted explicitly with approvePlatform.
+   */
+  async platform<T = unknown>(domain: PlatformDomain, action: string, input: PlatformRequest): Promise<PlatformResult<T>> {
+    const response = await this.request(`/platform/${encodeURIComponent(domain)}/${encodeURIComponent(action)}`, { method: "POST", body: input, idempotencyKey: randomUUID() });
+    if (response.status === 202) return await response.json() as PlatformApprovalRequired;
+    if (!response.ok) await this.throwFor(response);
+    return await response.json() as T;
+  }
+  async approvePlatform<T = unknown>(domain: PlatformDomain, action: string, input: Pick<PlatformRequest, "environmentId" | "groupId">, approval: PlatformApproval): Promise<T> {
+    const result = await this.platform<T>(domain, action, { ...input, approval });
+    if (isPlatformApprovalRequired(result)) throw new KnotplaneApiError(409, "Platform approval was not accepted");
+    return result;
+  }
+  capabilityClient(capability: PlatformCapability): PlatformCapabilityClient {
+    return new PlatformCapabilityClient(this.baseUrl, capability);
+  }
+  async listGroups(environmentId: string): Promise<PlatformGroup[]> {
+    const result = await this.platform<{ groups: PlatformGroup[] }>("groups", "list", { environmentId });
+    if (isPlatformApprovalRequired(result)) throw new KnotplaneApiError(409, "A read request unexpectedly requires approval");
+    return result.groups;
+  }
+  async createGroup(environmentId: string, input: { name: string; expiresAt?: number; pinned?: boolean }): Promise<PlatformGroup> {
+    return this.platformValue("groups", "create", { environmentId, ...input });
+  }
+  async issueCapability(environmentId: string, groupId: string, input: { audience: string; operations: string[]; expiresAt: number }): Promise<PlatformGrant & { token: string }> {
+    return this.platformValue("grants", "issue", { environmentId, groupId, ...input });
+  }
+  async listCapabilities(environmentId: string, groupId: string): Promise<PlatformGrant[]> {
+    const result = await this.platform<{ capabilities: PlatformGrant[] }>("grants", "list", { environmentId, groupId });
+    if (isPlatformApprovalRequired(result)) throw new KnotplaneApiError(409, "A read request unexpectedly requires approval");
+    return result.capabilities;
+  }
+  async revokeCapability(environmentId: string, groupId: string, id: string): Promise<{ revoked: true }> {
+    return this.platformValue("grants", "revoke", { environmentId, groupId, id });
+  }
+  async platformValue<T>(domain: PlatformDomain, action: string, input: PlatformRequest): Promise<T> {
+    const result = await this.platform<T>(domain, action, input);
+    if (isPlatformApprovalRequired(result)) throw new KnotplaneApiError(409, `Platform ${domain}.${action} requires explicit approval`);
+    return result;
+  }
+  platformApi(scope: PlatformScope): PlatformApi {
+    if (!scope.environmentId) throw new Error("Platform scope needs an environment ID");
+    const make = (domain: PlatformDomain): PlatformDomainClient => ({
+      call: <T>(action: string, input: Record<string, unknown> = {}) => this.platform<T>(domain, action, { ...input, ...scope }),
+      approve: <T>(action: string, approval: PlatformApproval) => this.approvePlatform<T>(domain, action, scope, approval),
+    });
+    return {
+      scope,
+      groups: make("groups"), grants: make("grants"),
+      databases: make("databases"), documents: make("documents"), buckets: make("buckets"), sites: make("sites"), snapshots: make("snapshots"),
+      queues: make("queues"), cron: make("cron"), mail: make("mail"), actors: make("actors"), workflows: make("workflows"), templates: make("templates"),
+      policies: make("policies"), pitr: make("pitr"), alerts: make("alerts"),
+      workers: make("workers"), sessions: make("sessions"), functions: make("functions"), usage: make("usage"), bindings: make("bindings"),
+      scale: make("scale"), plugins: make("plugins"), mcp: make("mcp"),
+    };
+  }
   private async json<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     const response = await this.request(path, options);
     if (!response.ok) await this.throwFor(response);
@@ -117,6 +235,24 @@ export class ControlClient {
     if (options.idempotencyKey) headers.set("idempotency-key", options.idempotencyKey);
     return fetch(`${this.baseUrl}${path}`, { method: options.method ?? "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
   }
+}
+
+export function isPlatformApprovalRequired(value: unknown): value is PlatformApprovalRequired {
+  return Boolean(value && typeof value === "object" && (value as { approvalRequired?: unknown }).approvalRequired === true);
+}
+
+async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action: string, input: PlatformRequest, token: string): Promise<T> {
+  if (!/^kp_cap_[A-Za-z0-9_-]{20,}$/.test(token)) throw new Error("Knotplane capability token is invalid");
+  const response = await fetch(`${baseUrl}/platform/${encodeURIComponent(domain)}/${encodeURIComponent(action)}`, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify(input),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ error: "Invalid JSON response" })) as { error?: unknown };
+    throw new KnotplaneApiError(response.status, typeof body.error === "string" ? body.error : `Request failed with ${response.status}`);
+  }
+  return await response.json() as T;
 }
 
 export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };

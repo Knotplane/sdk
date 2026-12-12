@@ -2,10 +2,11 @@
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { validateProject } from "@knotplane/config";
 import type { ChangeRequest, Environment, ProjectDefinition, ProjectState } from "@knotplane/core";
-import { ControlClient, KnotplaneApiError, type ControlState, type ServiceDeployment } from "@knotplane/sdk";
+import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type ControlState, type PlatformDomain, type PlatformRequest, type ServiceDeployment } from "@knotplane/sdk";
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
 type SessionFile = { url: string; cookie: string };
@@ -31,6 +32,26 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "preview": await commandPreview(args); return;
     case "close": await commandClose(args); return;
     case "git": await commandGit(args); return;
+    case "platform": await commandPlatform(args); return;
+    case "group": await commandPlatformAlias(args, "groups"); return;
+    case "grant": await commandPlatformAlias(args, "grants"); return;
+    case "queue": await commandPlatformAlias(args, "queues"); return;
+    case "cron": await commandPlatformAlias(args, "cron"); return;
+    case "mail": await commandPlatformAlias(args, "mail"); return;
+    case "template": await commandPlatformAlias(args, "templates"); return;
+    case "database": await commandPlatformAlias(args, "databases"); return;
+    case "document": await commandPlatformAlias(args, "documents"); return;
+    case "bucket": await commandPlatformAlias(args, "buckets"); return;
+    case "site": await commandPlatformAlias(args, "sites"); return;
+    case "snapshot": await commandPlatformAlias(args, "snapshots"); return;
+    case "worker": await commandPlatformAlias(args, "workers"); return;
+    case "session": await commandPlatformAlias(args, "sessions"); return;
+    case "function": await commandPlatformAlias(args, "functions"); return;
+    case "workflow": await commandPlatformAlias(args, "workflows"); return;
+    case "actor": await commandPlatformAlias(args, "actors"); return;
+    case "scale": await commandPlatformAlias(args, "scale"); return;
+    case "recovery": await commandRecovery(args); return;
+    case "mcp": await commandMcp(args); return;
     case "generate": await commandGenerate(args); return;
     case "help": case undefined: printHelp(); return;
     default: throw new Error(`Unknown command: ${args.command}`);
@@ -378,6 +399,168 @@ async function commandGit(args: ParsedArgs): Promise<void> {
   process.stdout.write(JSON.stringify(connection, null, 2) + "\n");
 }
 
+const platformDomains = new Set<PlatformDomain>([
+  "groups", "grants", "databases", "documents", "buckets", "sites", "snapshots",
+  "queues", "cron", "mail", "actors", "workflows", "templates", "policies", "pitr",
+  "alerts", "workers", "sessions", "functions", "usage", "bindings", "scale", "plugins", "mcp",
+]);
+
+async function commandPlatformAlias(args: ParsedArgs, domain: PlatformDomain): Promise<void> {
+  await commandPlatformRequest(args, domain, args.positionals[0] ?? "list", args.positionals.slice(1));
+}
+
+async function commandRecovery(args: ParsedArgs): Promise<void> {
+  const area = args.positionals[0];
+  if (area !== "policies" && area !== "pitr" && area !== "alerts") throw new Error("Usage: knotplane recovery <policies|pitr|alerts> <action> --environment <name-or-id>");
+  await commandPlatformRequest(args, area, args.positionals[1] ?? "list", args.positionals.slice(2));
+}
+
+/** Runs a scoped Platform request. Complex values are JSON, never inferred from shell fragments. */
+async function commandPlatform(args: ParsedArgs): Promise<void> {
+  const domain = args.positionals[0] as PlatformDomain | undefined;
+  if (!domain || !platformDomains.has(domain)) throw new Error("Usage: knotplane platform <domain> <action> --environment <name-or-id> [--group <id>] [--data JSON|--file input.json|--stdin]");
+  await commandPlatformRequest(args, domain, args.positionals[1] ?? "list", args.positionals.slice(2));
+}
+
+async function commandPlatformRequest(args: ParsedArgs, domain: PlatformDomain, action: string, ignored: string[]): Promise<void> {
+  if (ignored.length > 0) throw new Error("Platform request values must be passed with --data, --file, or --stdin");
+  if (!/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) throw new Error("Platform action is invalid");
+  const environmentSelector = getFlag(args, "environment");
+  if (!environmentSelector) throw new Error("--environment is required for platform operations");
+  const client = await clientFor(args);
+  const environment = selectEnvironment(await client.state(), environmentSelector, getFlag(args, "project"));
+  const groupId = getFlag(args, "group");
+  const approvalId = getFlag(args, "approval-id");
+  const approvalHash = getFlag(args, "approval-hash");
+  if ((approvalId === undefined) !== (approvalHash === undefined)) throw new Error("Pass both --approval-id and --approval-hash");
+  if (approvalId !== undefined && (getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined || hasFlag(args, "stdin"))) {
+    throw new Error("An approval request cannot include --data, --file, or --stdin; the reviewed request is stored server-side");
+  }
+  const input = approvalId === undefined ? await platformInput(args) : {};
+  const request: PlatformRequest = { ...input, environmentId: environment.id, ...(groupId === undefined ? {} : { groupId }) };
+  const result = approvalId === undefined
+    ? await client.platform(domain, action, request)
+    : await client.approvePlatform(domain, action, request, { id: approvalId, specHash: approvalHash as string, expiresAt: 0 });
+  if (isPlatformApprovalRequired(result)) {
+    process.stdout.write(JSON.stringify({ approvalRequired: true, domain, action, environmentId: environment.id, groupId: groupId ?? null, approval: result.approval }, null, 2) + "\n");
+    process.stdout.write(`Review then rerun this domain/action without input data using --approval-id ${result.approval.id} --approval-hash ${result.approval.specHash}.\n`);
+    return;
+  }
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
+
+async function platformInput(args: ParsedArgs): Promise<Record<string, unknown>> {
+  const inline = getFlag(args, "data");
+  const file = getFlag(args, "file");
+  const stdin = hasFlag(args, "stdin");
+  if (Number(inline !== undefined) + Number(file !== undefined) + Number(stdin) > 1) throw new Error("Use only one of --data, --file, or --stdin");
+  const raw = inline ?? (file === undefined ? (stdin ? await readPasswordFromStdin() : "{}") : await readFile(resolve(process.cwd(), file), "utf8"));
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error("Platform input must be a JSON object"); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Platform input must be a JSON object");
+  return value as Record<string, unknown>;
+}
+
+type JsonRpcRequest = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+type McpTool = { name: string; description: string; inputSchema: Record<string, unknown> };
+
+/**
+ * Minimal MCP stdio server. The wire stays JSON-RPC newline-delimited and
+ * exposes only the explicitly declared read tools and Change proposal tool.
+ */
+async function commandMcp(args: ParsedArgs): Promise<void> {
+  const selector = getFlag(args, "environment");
+  if (!selector) throw new Error("knotplane mcp requires --environment <name-or-id>");
+  const client = await clientFor(args);
+  const environment = selectEnvironment(await client.state(), selector, getFlag(args, "project"));
+  const groupId = getFlag(args, "group");
+  const write = (message: Record<string, unknown>): void => { process.stdout.write(JSON.stringify(message) + "\n"); };
+  const reply = (id: unknown, result: Record<string, unknown>): void => write({ jsonrpc: "2.0", id, result });
+  const failure = (id: unknown, code: number, message: string): void => write({ jsonrpc: "2.0", id, error: { code, message } });
+  // An MCP client gets an inspection-only server unless the user deliberately
+  // enables Change proposals for this invocation.  Proposals still only draft
+  // a Change; they cannot approve or apply one.
+  const tools = await mcpTools(client, environment.id, groupId, hasFlag(args, "allow-propose"));
+  const publishedTools = new Set(tools.map((tool) => tool.name));
+  const lineReader = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let initializeRequested = false;
+  let initialized = false;
+  for await (const line of lineReader) {
+    let request: JsonRpcRequest;
+    try { request = JSON.parse(line) as JsonRpcRequest; }
+    catch { failure(null, -32700, "Parse error"); continue; }
+    if (!request || typeof request !== "object" || Array.isArray(request)) { failure(null, -32600, "Invalid Request"); continue; }
+    const id = request.id;
+    if (request.jsonrpc !== "2.0" || typeof request.method !== "string") { if (id !== undefined) failure(id, -32600, "Invalid Request"); continue; }
+    try {
+      if (request.method === "initialize") {
+        initializeRequested = true;
+        reply(id, { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "knotplane", version: "0.0.1" } });
+        continue;
+      }
+      if (request.method === "notifications/initialized") {
+        if (!initializeRequested) throw new Error("Initialize must be called before initialized notification");
+        initialized = true;
+        continue;
+      }
+      if (!initialized && (request.method === "tools/list" || request.method === "tools/call")) throw new Error("MCP client must send notifications/initialized first");
+      if (request.method === "tools/list") { reply(id, { tools }); continue; }
+      if (request.method === "tools/call") {
+        const params = request.params;
+        if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Invalid tool call");
+        const raw = params as { name?: unknown; arguments?: unknown };
+        if (typeof raw.name !== "string") throw new Error("Tool name is required");
+        if (raw.arguments !== undefined && (!raw.arguments || typeof raw.arguments !== "object" || Array.isArray(raw.arguments))) throw new Error("Tool arguments must be a JSON object");
+        if (!publishedTools.has(raw.name)) throw new Error("Unknown Knotplane MCP tool");
+        const arguments_ = (raw.arguments ?? {}) as Record<string, unknown>;
+        const result = await callMcpTool(client, environment.id, groupId, raw.name, arguments_);
+        reply(id, { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] });
+        continue;
+      }
+      if (id !== undefined) failure(id, -32601, "Method not found");
+    } catch (error) { if (id !== undefined) failure(id, -32000, error instanceof Error ? error.message : "Knotplane MCP error"); }
+  }
+}
+
+async function mcpTools(client: ControlClient, environmentId: string, groupId: string | undefined, allowPropose: boolean): Promise<McpTool[]> {
+  const listed = await client.platform<Array<{ name: string; description?: string; action?: string; readOnly?: boolean; inputSchema?: Record<string, unknown> }>>("mcp", "list", { environmentId, ...(groupId === undefined ? {} : { groupId }) });
+  if (isPlatformApprovalRequired(listed)) throw new Error("MCP discovery unexpectedly requires approval");
+  return listed
+    .filter((tool) => allowPropose || tool.readOnly !== false)
+    .map((tool) => ({
+      name: tool.name,
+      description: tool.description ?? tool.name,
+      inputSchema: tool.inputSchema ?? mcpInputSchema(tool.action),
+    }));
+}
+
+function mcpInputSchema(action: string | undefined): Record<string, unknown> {
+  if (action === "changes.plan") {
+    return {
+      type: "object",
+      properties: { resources: { type: "array" }, services: { type: "array" }, actions: { type: "array" } },
+      additionalProperties: false,
+    };
+  }
+  return { type: "object", additionalProperties: false };
+}
+
+async function callMcpTool(client: ControlClient, environmentId: string, groupId: string | undefined, name: string, input: Record<string, unknown>): Promise<unknown> {
+  const shared = { environmentId, ...(groupId === undefined ? {} : { groupId }) };
+  const inspect = new Map<string, string>([
+    ["knotplane_environment_inspect", "environment.inspect"],
+    ["knotplane_services_list", "services.list"],
+    ["knotplane_resources_list", "resources.list"],
+  ]);
+  if (inspect.has(name)) return client.platformValue("mcp", "inspect", { ...shared, tool: inspect.get(name) });
+  if (name === "knotplane_changes_plan") {
+    const result = await client.platform("mcp", "propose", { ...shared, payload: input });
+    if (isPlatformApprovalRequired(result)) return { approvalRequired: true, approval: result.approval };
+    return result;
+  }
+  throw new Error("Unknown Knotplane MCP tool");
+}
+
 async function commandGenerate(args: ParsedArgs): Promise<void> {
   const config = await loadProject(args);
   const output = resolve(process.cwd(), getFlag(args, "out") ?? "knotplane.generated.ts");
@@ -639,7 +822,7 @@ async function loadProject(args: ParsedArgs): Promise<ProjectDefinition> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
+  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]\n  platform <domain> <action> --environment <name-or-id> [--group ID] [--data JSON|--file input.json|--stdin]\n  group | grant | queue | cron | mail | template | database | document | bucket | site | snapshot | worker | session | function | workflow | actor | scale <action> --environment <name-or-id>\n  recovery <policies|pitr|alerts> <action> --environment <name-or-id>\n  mcp --environment <name-or-id> [--group ID] [--allow-propose] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

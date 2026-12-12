@@ -88,6 +88,39 @@ npm run knotplane -- restore <backup-id> --environment recovery-2026-12
 
 管理画面のノード接続と同じ内容を設定ファイルでも宣言できます。`plan` は作成・更新・接続の差分を作り、productionでは `deploy`、`rollback`、`restart` もまずChangeとして保存します。内容を確認してから承認・反映します。developmentの `restart` はChangeを反映し、完了または失敗を確認してから結果を返します。
 
+## Platform API とCLI
+
+P1CからP2DのQueue、Cron、Micro DB、Document DB、Bucket、Static Site、Group、信頼済みWorker、Session、Workflow、Scale、バックアップ方針は、すべてEnvironmentとGroupの組で操作します。CLIでは読みやすい別名と共通コマンドを使えます。
+
+```bash
+# Groupを作り、同じGroup内にQueueを作る
+npm run knotplane -- group create --environment development --data '{"name":"orders","expiresAt":1893456000000}'
+npm run knotplane -- queue create --environment development --group GROUP_ID --data '{"name":"jobs"}'
+npm run knotplane -- queue send --environment development --group GROUP_ID --data '{"queueId":"QUEUE_ID","body":{"kind":"sync"}}'
+
+# 共通コマンド。JSONは --file または --stdin でも渡せる
+npm run knotplane -- platform databases create --environment development --group GROUP_ID --data '{"name":"tenant-data"}'
+npm run knotplane -- platform scale configure --environment production --group GROUP_ID --data '{"serviceId":"SERVICE_ID","replicas":2}'
+```
+
+productionなどの保護Environmentで書き込みを行うと、CLIは実行せずapproval IDとhashを表示します。内容を確認してから、表示された同じdomain/actionとEnvironment、Groupにapproval値だけを指定して再実行してください。再実行には`--data`、`--file`、`--stdin`を渡せません。レビュー済みの本文はControl Planeが保持し、CLIの再送値で差し替えられません。
+
+```bash
+npm run knotplane -- queue create --environment production --group GROUP_ID \
+  --approval-id APPROVAL_ID --approval-hash SPEC_HASH
+```
+
+Capabilityはアプリ用の期限付きtokenです。ownerのセッションをアプリへ渡さず、許可済みの`domain.action`だけを呼び出します。SDKでは`ControlClient.capabilityClient(...)`を使います。tokenは発行時の一度だけ返るため、ログ、設定ファイル、ブラウザへ保存しないでください。
+
+```ts
+const app = control.capabilityClient({ token, audience: "worker", environmentId, groupId });
+await app.call("queues", "send", { queueId, body: { kind: "sync" } });
+```
+
+### MCP
+
+`knotplane mcp --environment development --group GROUP_ID` はstdioのMCP serverです。既定では環境・サービス・Resourceを秘密情報なしで読む3種類だけを公開します。`--allow-propose` を明示すると、通常のChangeを作る`knotplane_changes_plan`も公開します。Changeの承認・適用はMCP経由ではできません。標準出力はJSON-RPCだけなので、診断出力を混ぜないでください。
+
 ```bash
 npm run knotplane -- plan knotplane.config.json
 npm run knotplane -- deploy knotplane.config.json

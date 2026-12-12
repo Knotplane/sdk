@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { filterBackups, hasServiceBindingCycle, main, resolvePostgreSQLResource, resolveService } from "../packages/cli/dist/main.js";
+import { ControlClient, PlatformCapabilityClient } from "../packages/sdk/dist/index.js";
 
 const workspace = resolve(import.meta.dirname, "..");
 const cli = resolve(workspace, "packages/cli/dist/main.js");
@@ -387,4 +390,101 @@ test("service lookup never selects an ambiguous project or environment", () => {
   assert.throws(() => resolveService(state, "api", "production", undefined), /ambiguous/);
   assert.equal(resolveService(state, "api", "production", "two").id, "service-2");
   assert.equal(resolveService(state, "api", "environment-1", undefined).id, "service-1");
+});
+
+test("Platform client keeps approval explicit and capability calls omit owner cookies", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    calls.push({ url: String(input), headers: new Headers(options.headers), body: options.body });
+    if (calls.length === 1) return Response.json({ approvalRequired: true, approval: { id: "approval", specHash: "hash", expiresAt: 9 } }, { status: 202 });
+    return Response.json({ id: "queue", status: "ready" });
+  };
+  try {
+    const owner = new ControlClient("http://control.test/api/v1");
+    const pending = await owner.platform("queues", "create", { environmentId: "environment", groupId: "group", name: "jobs" });
+    assert.equal(pending.approvalRequired, true);
+    const capability = new PlatformCapabilityClient("http://control.test/api/v1", { token: `kp_cap_${"a".repeat(32)}`, audience: "app", environmentId: "environment", groupId: "group" });
+    await capability.call("queues", "list");
+    assert.match(calls[0].url, /\/api\/v1\/platform\/queues\/create$/);
+    assert.equal(calls[1].headers.get("authorization"), `Bearer kp_cap_${"a".repeat(32)}`);
+    assert.equal(calls[1].headers.get("cookie"), null);
+    assert.deepEqual(JSON.parse(calls[1].body), { environmentId: "environment", groupId: "group", audience: "app" });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("platform CLI resolves an environment and prints an approval command without applying it", async () => {
+  const originalFetch = globalThis.fetch;
+  const lines = [];
+  const originalWrite = process.stdout.write;
+  process.stdout.write = (value) => { lines.push(String(value)); return true; };
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "production", protected: true }], resources: [], services: [] });
+    if (path.endsWith("/platform/queues/create")) return Response.json({ approvalRequired: true, approval: { id: "approval", specHash: "hash", expiresAt: 9 } }, { status: 202 });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await main(["queue", "create", "--environment", "production", "--project", "sample", "--data", '{"name":"jobs"}', "--url", "http://control.test/api/v1"]);
+    assert.match(lines.join(""), /--approval-id approval --approval-hash hash/);
+  } finally { globalThis.fetch = originalFetch; process.stdout.write = originalWrite; }
+});
+
+test("MCP CLI defaults to read-only tools and forwards only declared inspect calls", async () => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    received.push({ method: request.method, path: request.url, body });
+    const send = (value) => { response.setHeader("content-type", "application/json"); response.end(JSON.stringify(value)); };
+    if (request.url === "/api/v1/state") return send({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [] });
+    if (request.url === "/api/v1/platform/mcp/list") return send([
+      { name: "knotplane_environment_inspect", description: "Environment", action: "environment.inspect", readOnly: true },
+      { name: "knotplane_services_list", description: "Services", action: "services.list", readOnly: true },
+      { name: "knotplane_resources_list", description: "Resources", action: "resources.list", readOnly: true },
+      { name: "knotplane_changes_plan", description: "Plan", action: "changes.plan", readOnly: false },
+    ]);
+    if (request.url === "/api/v1/platform/mcp/inspect") return send({ resources: [] });
+    response.statusCode = 404;
+    return send({ error: "not found" });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/v1`;
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-mcp-"));
+  const sessionFile = join(directory, "session.json");
+  await writeFile(sessionFile, JSON.stringify({ url, cookie: "kp_session=test" }), "utf8");
+  const child = spawn(process.execPath, [cli, "mcp", "--environment", "development", "--project", "sample", "--url", url], {
+    cwd: directory,
+    env: { ...process.env, KNOTPLANE_SESSION_FILE: sessionFile },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  child.stdin.end([
+    JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "knotplane_resources_list", arguments: {} } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "knotplane_changes_plan", arguments: {} } }),
+  ].join("\n") + "\n");
+  await once(child, "close");
+  await new Promise((resolve) => server.close(resolve));
+  assert.equal(stderr, "");
+  const replies = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.match(replies.find((reply) => reply.id === 0).error.message, /notifications\/initialized/);
+  const listed = replies.find((reply) => reply.id === 2).result.tools;
+  assert.deepEqual(listed.map((tool) => tool.name), ["knotplane_environment_inspect", "knotplane_services_list", "knotplane_resources_list"]);
+  assert.deepEqual(replies.find((reply) => reply.id === 3).result.content[0], { type: "text", text: JSON.stringify({ resources: [] }, null, 2) });
+  assert.match(replies.find((reply) => reply.id === 4).error.message, /Unknown Knotplane MCP tool/);
+  assert.equal(received.filter((entry) => entry.path === "/api/v1/platform/mcp/inspect").length, 1);
+  assert.equal(received.some((entry) => entry.path === "/api/v1/platform/mcp/propose"), false);
 });
