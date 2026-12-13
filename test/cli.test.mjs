@@ -97,6 +97,74 @@ test("selected sync uses the dedicated endpoint and rejects blank, duplicate, or
   }
 });
 
+test("shared variables list names and scope writes without a fallback scope", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  let output = "";
+  const state = { agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [] };
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, method: options.method, body: options.body });
+    if (path.endsWith("/state")) return Response.json(state);
+    if (path.endsWith("/variables") && options.method === "GET") return Response.json({ names: ["API_TOKEN"], version: "v1" });
+    if (path.endsWith("/variables") && options.method === "POST") return Response.json({ names: [], version: "v2" });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  process.stdout.write = (value) => { output += String(value); return true; };
+  try {
+    await main(["variables", "list", "--project", "sample", "--url", "http://control.test/api/v1"]);
+    assert.match(output, /API_TOKEN/);
+    await main(["variables", "unset", "API_TOKEN", "--environment", "development", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { version: "v1", set: {}, unset: ["API_TOKEN"] });
+    for (const args of [
+      ["variables", "list", "--project", "sample", "--environment", "development"],
+      ["variables", "unset", "bad-name", "--project", "sample"],
+      ["variables", "set", "API_TOKEN", "--project", "sample"],
+      ["variables", "list", "--service", "api"],
+    ]) {
+      const before = calls.length;
+      await assert.rejects(() => main([...args, "--url", "http://control.test/api/v1"]));
+      assert.equal(calls.length, before, "an invalid shared-variable command must not choose another scope");
+    }
+  } finally { process.stdout.write = originalWrite; globalThis.fetch = originalFetch; }
+});
+
+test("shared variable set accepts its value only from stdin and prints names only", async () => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    received.push({ path: request.url, body: raw ? JSON.parse(raw) : undefined });
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/state") return response.end(JSON.stringify({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [], resources: [], services: [] }));
+    if (request.url === "/api/v1/projects/project/variables" && request.method === "GET") return response.end(JSON.stringify({ names: ["OLD_FLAG"], version: "v1" }));
+    if (request.url === "/api/v1/projects/project/variables" && request.method === "POST") return response.end(JSON.stringify({ names: ["API_TOKEN", "OLD_FLAG"], version: "v2" }));
+    response.statusCode = 404;
+    return response.end(JSON.stringify({ error: "not found" }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/v1`;
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-shared-variables-"));
+  const sessionFile = join(directory, "session.json");
+  await writeFile(sessionFile, JSON.stringify({ url, cookie: "kp_session=test" }), "utf8");
+  const child = spawn(process.execPath, [cli, "variables", "set", "API_TOKEN", "--value-stdin", "--project", "sample", "--url", url], { cwd: directory, env: { ...process.env, KNOTPLANE_SESSION_FILE: sessionFile }, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  child.stdin.end("stdin-only-value");
+  const [exitCode] = await once(child, "close");
+  await new Promise((done) => server.close(() => done()));
+  assert.equal(exitCode, 0, stderr);
+  assert.deepEqual(received.map((item) => item.path), ["/api/v1/state", "/api/v1/projects/project/variables", "/api/v1/projects/project/variables"]);
+  assert.deepEqual(received.at(-1)?.body, { version: "v1", set: { API_TOKEN: "stdin-only-value" }, unset: [] });
+  assert.match(stdout, /API_TOKEN/);
+  assert.doesNotMatch(stdout, /stdin-only-value/);
+});
+
 test("GitHub App CLI lists permitted repos, links a service without secrets, and imports a web service", async () => {
   const originalFetch = globalThis.fetch;
   const originalWrite = process.stdout.write;

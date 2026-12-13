@@ -33,6 +33,11 @@ export type GitHubAppRepository = { installationId: number; repositoryId: number
 export type GitHubAppConnectionInput = { serviceId: string; installationId: number; repositoryId: number; branch: string; autoDeploy: boolean; previews: boolean };
 export type GitHubAppImportInput = { environmentId: string; installationId: number; repositoryId: number; name: string; kind: "web" | "bot"; branch?: string; port?: number; domains?: readonly string[]; subdirectory?: string; autoDeploy: boolean; previews: boolean };
 export type GitHubAppImport = { change: Change; repository: string; branch: string; sha: string; serviceId?: string };
+/** Names and optimistic-concurrency version for one shared-variable scope.
+ * Values are deliberately never returned by the Control Plane. */
+export type SharedVariableMetadata = { names: string[]; version: string };
+export type SharedVariableUpdate = { version: string; set?: Readonly<Record<string, string>>; unset?: readonly string[] };
+export type SharedVariableScope = "projects" | "environments";
 
 export class KnotplaneApiError extends Error {
   readonly status: number;
@@ -230,6 +235,19 @@ export class ControlClient {
   async state(): Promise<ControlState> { return this.json<ControlState>("/state"); }
   async createProject(name: string): Promise<{ id: string; name: string }> { return this.json("/projects", { method: "POST", body: { name } }); }
   async createEnvironment(projectId: string, name: string, options: { protected?: boolean } = {}): Promise<Environment> { return this.json("/environments", { method: "POST", body: { projectId, name, ...options } }); }
+  /** Lists names and a version. Secret values never leave Control. */
+  async sharedVariables(scope: SharedVariableScope, id: string): Promise<SharedVariableMetadata> {
+    return this.json(`/${scope}/${sharedVariableId(id)}/variables`);
+  }
+  /** Atomically updates one scope. `version` rejects stale writes and values
+   * are write-only. */
+  async updateSharedVariables(scope: SharedVariableScope, id: string, input: SharedVariableUpdate): Promise<SharedVariableMetadata> {
+    const set = input.set === undefined ? {} : { ...input.set };
+    const unset = input.unset === undefined ? [] : [...input.unset];
+    return this.json(`/${scope}/${sharedVariableId(id)}/variables`, {
+      method: "POST", body: { version: input.version, set, unset }, idempotencyKey: randomUUID(), browserOrigin: true,
+    });
+  }
   async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
   async deployService(environmentId: string, name: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json("/services", { method: "POST", body: { environmentId, name, ...spec }, idempotencyKey: randomUUID() }); }
   async updateService(serviceId: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/deploy`, { method: "POST", body: spec, idempotencyKey: randomUUID() }); }
@@ -439,6 +457,11 @@ export function isPlatformApprovalRequired(value: unknown): value is PlatformApp
 
 function validatePlatformRoute(domain: string, action: string): void {
   if (!platformRoutePattern.test(domain) || !platformRoutePattern.test(action)) throw new Error("Platform route is invalid");
+}
+
+function sharedVariableId(id: string): string {
+  if (typeof id !== "string" || id.length === 0 || id.length > 128 || /[\u0000-\u001f\u007f]/.test(id)) throw new Error("Knotplane shared-variable scope ID is invalid");
+  return encodeURIComponent(id);
 }
 
 async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action: string, input: PlatformRequest, token: string): Promise<T> {

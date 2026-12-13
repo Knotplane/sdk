@@ -35,6 +35,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "restore": await commandRestore(args); return;
     case "changes": await commandChanges(args); return;
     case "sync": await commandSync(args); return;
+    case "variables": await commandVariables(args); return;
     case "preview": await commandPreview(args); return;
     case "close": await commandClose(args); return;
     case "git": await commandGit(args); return;
@@ -157,6 +158,15 @@ async function readPasswordFromStdin(): Promise<string> {
   let value = "";
   for await (const chunk of process.stdin) value += chunk;
   return value.trimEnd();
+}
+
+/** Shared-variable values must not enter argv, shell history, or config files.
+ * A terminal newline is framing only. Other characters are preserved. */
+async function readVariableValueFromStdin(): Promise<string> {
+  process.stdin.setEncoding("utf8");
+  let value = "";
+  for await (const chunk of process.stdin) value += chunk;
+  return value.endsWith("\r\n") ? value.slice(0, -2) : value.endsWith("\n") ? value.slice(0, -1) : value;
 }
 
 async function commandLogout(args: ParsedArgs): Promise<void> {
@@ -380,6 +390,36 @@ async function commandSync(args: ParsedArgs): Promise<void> {
     return;
   }
   process.stdout.write(JSON.stringify(await client.planChange({ environmentId: target.id, sourceEnvironmentId: source.id }), null, 2) + "\n");
+}
+
+const variableNamePattern = /^[A-Z][A-Z0-9_]{0,62}$/;
+
+async function commandVariables(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0] ?? "list";
+  if (!(["list", "set", "unset"] as string[]).includes(action))
+    throw new Error("Usage: knotplane variables <list|set|unset> [NAME] --project <name-or-id> | --environment <name-or-id>");
+  const allowed = new Set(["project", "environment", "value-stdin", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown variables option: --${flag}`);
+  const name = args.positionals[1];
+  if ((action === "list" && args.positionals.length !== 1) || (action !== "list" && (args.positionals.length !== 2 || !name || !variableNamePattern.test(name))))
+    throw new Error("Usage: knotplane variables list --project <name-or-id> | --environment <name-or-id>\n       knotplane variables set NAME --value-stdin --project <name-or-id> | --environment <name-or-id>\n       knotplane variables unset NAME --project <name-or-id> | --environment <name-or-id>");
+  const projectSelector = getFlag(args, "project"), environmentSelector = getFlag(args, "environment");
+  if (Boolean(projectSelector) === Boolean(environmentSelector)) throw new Error("Select exactly one scope with --project or --environment");
+  if (action === "list" && args.flags.has("value-stdin")) throw new Error("variables list does not accept --value-stdin");
+  if (action === "set" && !hasFlag(args, "value-stdin")) throw new Error("variables set requires --value-stdin. Values are accepted only from standard input.");
+  if (action === "unset" && args.flags.has("value-stdin")) throw new Error("variables unset does not accept --value-stdin");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const scope = projectSelector ? "projects" as const : "environments" as const;
+  const target = projectSelector ? selectProject(state, projectSelector) : selectEnvironment(state, environmentSelector as string);
+  const metadata = await client.sharedVariables(scope, target.id);
+  if (action === "list") { process.stdout.write(JSON.stringify(metadata, null, 2) + "\n"); return; }
+  if (action === "set") {
+    const value = await readVariableValueFromStdin();
+    process.stdout.write(JSON.stringify(await client.updateSharedVariables(scope, target.id, { version: metadata.version, set: { [name as string]: value } }), null, 2) + "\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify(await client.updateSharedVariables(scope, target.id, { version: metadata.version, unset: [name as string] }), null, 2) + "\n");
 }
 
 function syncNames(value: string | undefined, flag: "--services" | "--resources"): string[] {
@@ -931,6 +971,13 @@ function selectEnvironment(state: ProjectState, selector: string, projectSelecto
   return matches[0] as Environment;
 }
 
+function selectProject(state: ProjectState, selector: string): { id: string; name: string } {
+  const matches = state.projects.filter((item) => item.id === selector || item.name === selector);
+  if (matches.length === 0) throw new Error(`Project not found: ${selector}`);
+  if (matches.length > 1) throw new Error(`Project ${selector} is ambiguous. Use its ID.`);
+  return matches[0] as { id: string; name: string };
+}
+
 function defaultResourceName(logicalName: string): string {
   const value = logicalName.toLowerCase().replace(/_/g, "-");
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(value)) throw new Error(`Resource key needs a lowercase platform name: ${logicalName}`);
@@ -1055,6 +1102,9 @@ function printHelp(): void {
     "  deploy [config.json|config.ts --trust-ts] [--url URL]",
     "  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]",
     "  sync --from environment --to environment [--services api,web] [--resources db] [--project name-or-id] [--url URL]",
+    "  variables list --project name-or-id | --environment name-or-id [--url URL]",
+    "  variables set NAME --value-stdin --project name-or-id | --environment name-or-id [--url URL]",
+    "  variables unset NAME --project name-or-id | --environment name-or-id [--url URL]",
     "  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]",
     "  close <preview-environment-id> [--url URL]",
     "  git repos [--url URL]",

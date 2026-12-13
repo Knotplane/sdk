@@ -85,6 +85,22 @@ npm run knotplane -- backups --project sample --environment production
 npm run knotplane -- restore <backup-id> --environment recovery-2026-12
 ```
 
+### 共有環境変数
+
+共有変数はプロジェクトの既定値、環境の上書き、サービス個別の値の順に解決されます。値は取得できず、一覧には名前だけが出ます。変更は次回デプロイから使われ、現在稼働中のrevisionやPreviewへは自動で入りません。
+
+```bash
+# 名前だけ確認
+npm run knotplane -- variables list --project sample
+npm run knotplane -- variables list --environment staging
+
+# 値はargvに渡さず標準入力だけで設定
+printf '%s' "$API_TOKEN" | npm run knotplane -- variables set API_TOKEN --value-stdin --environment staging
+npm run knotplane -- variables unset API_TOKEN --environment staging
+```
+
+Previewはプロジェクトや元環境の共有値を継承しません。Preview自身へ明示した値だけが次回デプロイで使われます。
+
 ## Railway風の運用フロー
 
 管理画面のノード接続と同じ内容を設定ファイルでも宣言できます。`plan` は作成・更新・接続の差分を作り、productionでは `deploy`、`rollback`、`restart` もまずChangeとして保存します。内容を確認してから承認・反映します。developmentの `restart` はChangeを反映し、完了または失敗を確認してから結果を返します。

@@ -290,6 +290,23 @@ test("ControlClient sends staged deployment, preview, and Git requests to the P1
   }
 });
 
+test("ControlClient reads shared variable metadata and sends write-only scoped updates", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    calls.push({ path: new URL(String(input)).pathname, method: options.method, body: options.body, headers: new Headers(options.headers) });
+    return Response.json({ names: ["API_TOKEN"], version: "version-2" });
+  };
+  try {
+    const client = new ControlClient("https://control.test/api/v1");
+    assert.deepEqual(await client.sharedVariables("projects", "project"), { names: ["API_TOKEN"], version: "version-2" });
+    assert.deepEqual(await client.updateSharedVariables("environments", "environment", { version: "version-2", set: { API_TOKEN: "never-returned" }, unset: ["OLD_TOKEN"] }), { names: ["API_TOKEN"], version: "version-2" });
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/projects/project/variables", "/api/v1/environments/environment/variables"]);
+    assert.deepEqual(JSON.parse(calls[1].body), { version: "version-2", set: { API_TOKEN: "never-returned" }, unset: ["OLD_TOKEN"] });
+    assert.equal(calls[1].headers.get("origin"), "https://control.test");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("ControlClient lists GitHub App repositories and sends the Control origin for App writes", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
