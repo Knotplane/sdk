@@ -5,3 +5,4 @@ dist/
 knotplane.config.json
 !examples/knotplane.config.json
 !examples/service-graph/knotplane.config.json
+!examples/cube-rpc/knotplane.config.json

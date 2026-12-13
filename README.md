@@ -7,6 +7,7 @@
 - `@knotplane/core` は設定、Binding、Control Plane API で共有する型
 - `@knotplane/config` は `defineProject()` と設定の実行時検証
 - `@knotplane/sdk` は Binding の検証、PostgreSQL と Valkey の接続、Control Plane API Client
+- `@knotplane/rpc` は宣言済みService RPCのProvider、型付きClient、routing helper
 - `@knotplane/drizzle/postgres` は Knotplane の PostgreSQL URL から Drizzle を生成する薄い Adapter
 - `@knotplane/cli` は設定の適用、ログ、ロールバック、型付き Binding ファイルの生成
 
@@ -232,6 +233,40 @@ const response = await services.BACKEND.fetch("/users");
 ```
 
 `services.BACKEND.fetch()` は先頭が `/` の相対パスだけを送れます。CookieとAuthorizationヘッダーは引き継がず、宣言した内部service以外へ移動できません。HTTPリダイレクトもエラーとして扱います。
+
+### 型付きService RPC
+
+`@knotplane/rpc` と `rpcBindings` は、同じEnvironment内の `web` または `bot` serviceへ、明示したversion・methodだけを型付きで接続します。従来のHTTP Service Binding、`services.BACKEND.fetch()`、Private Networkは置き換えません。
+
+```json
+"bot": {
+  "image": "guild-bot:local",
+  "rpc": { "port": 3100, "versions": { "v1": {
+    "getGuild": { "input": ["string"], "output": { "nullable": { "object": { "id": "string", "name": "string" } } }, "routing": ["route"] }
+  } } }
+},
+"api": {
+  "kind": "web", "image": "guild-api:local", "port": 3000,
+  "rpcBindings": { "BOT": { "service": "bot", "version": "v1", "methods": ["getGuild"] } }
+}
+```
+
+`knotplane generate ... --service api` は、鍵や内部URLを含めずに `env.BOT.getGuild(id)` を生成します。routingを契約に含めたmethodだけが `.shard()`、`.route()`、`.broadcast()` から利用できます。mutationは `idempotency: "required"` と `.withIdempotencyKey()` を必要とし、broadcastは使えません。
+
+```ts
+import { env } from "./knotplane.generated.js";
+const guild = await env.BOT.getGuild(guildId);
+```
+
+契約やBindingだけを更新・削除する場合も通常のChangeです。`rpc plan` は直接適用しません。
+
+```bash
+npm run knotplane -- rpc plan api --environment production \
+  --data '{"rpcBindings":{"BOT":{"service":"bot","version":"v1","methods":["getGuild"]}}}'
+npm run knotplane -- rpc usage bot --environment production
+```
+
+receiverは入力・出力schema、Environment内のservice identity、method grant、timeout、同時実行数を検証し、本文や鍵を含まない監査メタデータだけを記録します。Guildなどの利用者権限はRPC認証とは別にreceiverが検証します。詳しい利用例と制限は[Service RPC](docs/service-rpc.md)を参照してください。
 
 ## Private network
 

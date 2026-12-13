@@ -108,6 +108,77 @@ test("configuration validates service links while allowing an explicit private s
   assert.throws(() => validateProject({ ...project, services: { ...project.services, frontend: { ...project.services.frontend, bindings: { BACKEND: { service: "BackEnd" } } } } }), /invalid service binding/);
 });
 
+test("configuration validates versioned RPC providers and binds only declared methods", () => {
+  const project = {
+    name: "rpc-graph",
+    services: {
+      bot: {
+        image: "bot:local",
+        rpc: {
+          port: 3100,
+          versions: {
+            v1: {
+              getGuild: { input: ["string"], output: { nullable: { object: { id: "string", name: "string" } } }, routing: ["route"] },
+              getStats: { input: [], output: { object: { guilds: "number" } }, routing: ["shard", "broadcast"] },
+            },
+          },
+        },
+      },
+      api: { kind: "web", image: "api:local", port: 3000, rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["getGuild", "getStats"] } } },
+    },
+  };
+  assert.doesNotThrow(() => validateProject(project));
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, api: { ...project.services.api, rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["missing"] } } } } }), /unavailable contract method/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, bot: { ...project.services.bot, rpc: { ...project.services.bot.rpc, port: 80 } } } }), /RPC port/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, bot: { ...project.services.bot, rpc: { ...project.services.bot.rpc, versions: { v1: { then: { input: [], output: "null" } } } } } } }), /RPC method/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, api: { ...project.services.api, variables: { BOT: "collision" } } } }), /HTTP and RPC binding|reuse/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, bot: { ...project.services.bot, rpc: { ...project.services.bot.rpc, versions: { v1: { mutate: { input: [], output: "null", mutation: true, routing: ["broadcast"] } } } } } } }), /mutation/);
+});
+
+test("configuration mirrors Core RPC contract boundaries", () => {
+  const simpleMethod = { input: [], output: "null" };
+  const fields = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`field${index}`, "string"]));
+  const methods = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`method${index}`, index === 0 ? { input: Array.from({ length: 32 }, () => "string"), output: { object: fields } } : simpleMethod]));
+  const project = {
+    name: "rpc-boundaries",
+    services: {
+      bot: { image: "bot:local", rpc: { port: 3100, versions: { v1: methods } } },
+      api: { kind: "web", image: "api:local", port: 3000, rpcBindings: { BOT: { service: "bot", version: "v1", methods: Object.keys(methods) } } },
+    },
+  };
+  assert.doesNotThrow(() => validateProject(project));
+  const versions100 = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`v${index + 1}`, { get: simpleMethod }]));
+  assert.doesNotThrow(() => validateProject({ name: "versions", services: { bot: { image: "bot:local", rpc: { port: 3100, versions: versions100 } } } }));
+  const fields101 = { ...fields, field100: "string" };
+  const versions101 = { ...versions100, v101: { get: simpleMethod } };
+  const methods101 = { ...methods, method100: simpleMethod };
+  let tooDeep = "string";
+  for (let index = 0; index < 13; index += 1) tooDeep = { array: tooDeep };
+  const replaceBot = (rpc) => ({ ...project, services: { ...project.services, bot: { ...project.services.bot, rpc }, api: { ...project.services.api, rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["get"] } } } } });
+  const bounded = (overrides) => replaceBot({ port: 1024, versions: { v1: { get: { input: [], output: "null", timeoutMs: 10, maxConcurrent: 1, routing: ["shard", "route", "broadcast"], ...overrides } } } });
+  assert.doesNotThrow(() => validateProject(bounded({ timeoutMs: 30_000, maxConcurrent: 100 })));
+  assert.doesNotThrow(() => validateProject(replaceBot({ port: 65_535, versions: { v1: { get: simpleMethod } } })));
+  assert.throws(() => validateProject(replaceBot({ port: 1023, versions: { v1: { get: simpleMethod } } })), /RPC port/);
+  assert.throws(() => validateProject(replaceBot({ port: 65_536, versions: { v1: { get: simpleMethod } } })), /RPC port/);
+  assert.throws(() => validateProject(bounded({ timeoutMs: 9 })), /timeoutMs/);
+  assert.throws(() => validateProject(bounded({ timeoutMs: 30_001 })), /timeoutMs/);
+  assert.throws(() => validateProject(bounded({ maxConcurrent: 0 })), /maxConcurrent/);
+  assert.throws(() => validateProject(bounded({ maxConcurrent: 101 })), /maxConcurrent/);
+  assert.throws(() => validateProject(bounded({ routing: ["shard", "route", "broadcast", "shard"] })), /routing/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v0: { get: simpleMethod } } })), /RPC version/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: { get: { input: Array.from({ length: 33 }, () => "string"), output: "null" } } } })), /input/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: { get: { input: [], output: { object: { _field: "string" } } } } } })), /object/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: { get: { input: [], output: { object: fields101 } } } } })), /object/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: { get: { input: [], output: tooDeep } } } })), /nested too deeply/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: { get: { input: [], output: "null", routing: [] } } } })), /routing/);
+  assert.throws(() => validateProject(replaceBot({ port: 3100, versions: { v1: methods101 } })), /methods/);
+  assert.throws(() => validateProject({ name: "versions", services: { bot: { image: "bot:local", rpc: { port: 3100, versions: versions101 } } } }), /versions/);
+  assert.throws(() => validateProject({ ...project, services: { ...project.services, api: { ...project.services.api, rpcBindings: { BOT: { service: "bot", version: "v1", methods: [...Object.keys(methods), "extra"] } } } } }), /RPC bindings/);
+  assert.doesNotThrow(() => validateProject({ name: "self", services: { bot: { image: "bot:local", rpc: { port: 3100, versions: { v1: { get: simpleMethod } } }, rpcBindings: { SELF: { service: "bot", version: "v1", methods: ["get"] } } } } }));
+  assert.throws(() => validateProject({ name: "caller", services: { bot: { image: "bot:local", rpc: { port: 3100, versions: { v1: { get: simpleMethod } } } }, "Cube Bot": { image: "client:local", rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["get"] } } } } }), /DNS-safe service name/);
+  assert.doesNotThrow(() => validateProject({ name: "http-only", services: { api: { kind: "web", image: "api:local", port: 3000 } } }));
+});
+
 test("configuration accepts a control-plane DNS name that starts with a digit", () => {
   assert.doesNotThrow(() => validateProject({
     name: "graph",
@@ -213,6 +284,76 @@ test("ControlClient sends staged deployment, preview, and Git requests to the P1
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("ControlClient plans RPC declarations and reads redacted receiver usage", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, method: options?.method, body: options?.body });
+    if (path.endsWith("/rpc/plan")) return Response.json({ id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    return Response.json({ items: [{ caller: "api", target: "bot", version: "v1", method: "getGuild", outcome: "ok", count: 1, durationMs: 3 }] });
+  };
+  try {
+    const client = new ControlClient("http://control.test/api/v1");
+    await client.planServiceRPC("service", { rpc: null, rpcBindings: null });
+    const usage = await client.serviceRPCUsage("service");
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/services/service/rpc/plan", "/api/v1/services/service/rpc/usage"]);
+    assert.equal(calls[0].method, "POST");
+    assert.deepEqual(JSON.parse(calls[0].body), { rpc: null, rpcBindings: null });
+    assert.equal(calls[1].method, "GET");
+    assert.equal(usage.items[0]?.method, "getGuild");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("SDK platform route validation accepts underscore actions used by MCP planning", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options) => {
+    calls.push({ path: new URL(String(input)).pathname, body: options?.body });
+    return Response.json({ id: "change", status: "validated" });
+  };
+  try {
+    const client = new ControlClient("http://control.test/api/v1");
+    await client.platform("mcp", "ai_propose", { environmentId: "environment", request: "create valkey resource cache" });
+    assert.deepEqual(calls, [{ path: "/api/v1/platform/mcp/ai_propose", body: JSON.stringify({ environmentId: "environment", request: "create valkey resource cache" }) }]);
+    await assert.rejects(() => client.platform("mcp", "bad/action", { environmentId: "environment" }), /Platform route is invalid/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("named platform resources forward sandbox artifacts, explicit previews, tools, and data without hiding approval", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, body: JSON.parse(options.body) });
+    if (path.endsWith("/sessions/sandbox")) return Response.json({ approvalRequired: true, approval: { id: "approval", specHash: "hash", expiresAt: 1 } }, { status: 202 });
+    return Response.json({ ok: true });
+  };
+  try {
+    const client = new ControlClient("http://control.test/api/v1");
+    const api = client.platformResources({ environmentId: "environment", groupId: "group" });
+    const legacySandbox = await api.sessions.sandbox({ sessionId: "session", command: ["npm", "run", "test"] });
+    assert.equal(legacySandbox.approvalRequired, true);
+    const sandbox = await api.sessions.sandbox({ sessionId: "session", command: ["npm", "run", "test"], artifacts: ["dist/index.html"] });
+    assert.equal(sandbox.approvalRequired, true);
+    await api.sessions.preview({ sessionId: "session", paths: ["dist/index.html"] });
+    await api.sessions.usage();
+    await api.databases.createTable({ resourceId: "database", table: "orders", schema: { total: "number" }, indexes: ["total"] });
+    await api.documents.createCollection({ resourceId: "documents", collection: "notes", schema: { title: "string" } });
+    await api.tools.create({ name: "note-read", workerId: "worker", targetDomain: "documents", targetAction: "get", targetResourceId: "documents", expiresAt: 2 });
+    await api.tools.invoke({ toolId: "tool", input: { key: "welcome" } });
+    await client.platformApi({ environmentId: "environment", groupId: "group" }).appTools.call("list");
+    assert.deepEqual(calls.map((call) => call.path), [
+      "/api/v1/platform/sessions/sandbox", "/api/v1/platform/sessions/sandbox", "/api/v1/platform/sessions/preview", "/api/v1/platform/usage/list", "/api/v1/platform/databases/createTable", "/api/v1/platform/documents/createCollection", "/api/v1/platform/app-tools/create", "/api/v1/platform/app-tools/invoke", "/api/v1/platform/app-tools/list",
+    ]);
+    assert.deepEqual(calls[0].body.command, ["npm", "run", "test"]);
+    assert.deepEqual(calls[0].body.artifacts, []);
+    assert.deepEqual(calls[1].body.artifacts, ["dist/index.html"]);
+    assert.deepEqual(calls[2].body.paths, ["dist/index.html"]);
+    assert.equal(calls.every((call) => call.body.environmentId === "environment" && call.body.groupId === "group"), true);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("disconnectGitConnection accepts Knotplane's successful empty response", async () => {

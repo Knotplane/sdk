@@ -7,6 +7,24 @@ export type ResourceDefinition = { type: ResourceType; name?: string };
 export type ServiceLimits = { cpu?: number; memoryMB?: number; pids?: number };
 export type GitSource = { url: string; ref?: string; subdirectory?: string };
 export type ServiceBinding = string | { service: string };
+/** Declarative, versioned RPC schemas. The Control Plane validates this shape
+ * again; these types keep configuration and generated clients in agreement. */
+export type RPCSchema =
+  | "string" | "number" | "boolean" | "null"
+  | { object: Readonly<Record<string, RPCSchema>> }
+  | { array: RPCSchema }
+  | { nullable: RPCSchema };
+export type RPCMethod = {
+  input: readonly RPCSchema[];
+  output: RPCSchema;
+  timeoutMs?: number;
+  maxConcurrent?: number;
+  mutation?: boolean;
+  idempotency?: "required";
+  routing?: readonly ("shard" | "route" | "broadcast")[];
+};
+export type RPCContract = { port: number; versions: Readonly<Record<string, Readonly<Record<string, RPCMethod>>>> };
+export type RPCBinding = { service: string; version: string; methods: readonly string[] };
 export type ServiceDefinition<Bindings extends object = Record<string, ServiceBinding>> = {
   kind?: ServiceKind;
   image?: string;
@@ -14,6 +32,8 @@ export type ServiceDefinition<Bindings extends object = Record<string, ServiceBi
   port?: number;
   domains?: string[];
   bindings?: Bindings;
+  rpc?: RPCContract;
+  rpcBindings?: Readonly<Record<string, RPCBinding>>;
   variables?: Record<string, string>;
   /** A command run as an argv array before a new service revision is started. */
   preDeploy?: string[];
@@ -31,7 +51,7 @@ export type ProjectState = {
   projects: Array<{ id: string; name: string }>;
   environments: Array<Environment>;
   resources: Array<{ id: string; environmentId: string; name: string; type: ResourceType; state: string; lastError: string | null }>;
-  services: Array<{ id: string; environmentId: string; name: string; image?: string; kind?: ServiceKind; bindings?: Record<string, string>; limits?: ServiceLimits; desired: DesiredState; state: string; containerId: string | null; lastError: string | null; operationId: string | null }>;
+  services: Array<{ id: string; environmentId: string; name: string; image?: string; kind?: ServiceKind; bindings?: Record<string, string>; rpc?: RPCContract; rpcBindings?: Readonly<Record<string, RPCBinding>>; limits?: ServiceLimits; desired: DesiredState; state: string; containerId: string | null; lastError: string | null; operationId: string | null }>;
   changes?: Change[];
   gitConnections?: GitConnection[];
 };
@@ -52,7 +72,7 @@ export type ChangeAction = "create" | "update" | "noop" | "retain" | "start" | "
 export type ChangeItem = { kind: "resource" | "service"; name: string; action: ChangeAction; status: string; fields?: string[]; error?: string; operationId?: string };
 export type Change = { id: string; environmentId: string; sourceEnvironmentId?: string; status: ChangeStatus; baseRevision: string; specHash: string; expiresAt: number; items: ChangeItem[] };
 export type ChangeResource = { name: string; type: ResourceType };
-export type ChangeService = { name: string; image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
+export type ChangeService = { name: string; image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; rpc?: RPCContract; rpcBindings?: Readonly<Record<string, RPCBinding>>; limits?: ServiceLimits };
 export type ChangeRequest = { environmentId: string; sourceEnvironmentId?: string; resources?: ChangeResource[]; services?: ChangeService[]; actions?: Array<{ serviceId: string; action: "start" | "stop" | "rollback" | "restart" }> };
 export type GitConnection = { id: string; serviceId: string; repositoryId: number; repository: string; branch: string; autoDeploy: boolean; previews: boolean; webhookPath: string; lastEvent?: string; lastStatus?: string; lastSha?: string; lastChangeId?: string; lastError?: string };
 export type Operation = { id: string; serviceId?: string; resourceId?: string; state: OperationState; error: string | null };

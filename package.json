@@ -9,7 +9,8 @@
     "build": "tsc -b",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --pretty false && tsc --noEmit -p test/tsconfig.json --pretty false",
-    "test": "npm run build && node --test test/cli.test.mjs test/config.test.mjs",
+    "test": "npm run build && node --test test/cli.test.mjs test/config.test.mjs test/rpc.test.mjs test/rpc-routing.test.mjs",
+    "test:e2e:platform-live": "npm run build && node --test test/platform-live.mjs",
     "test:pack": "npm run clean && node --test test/pack.test.mjs",
     "knotplane": "node packages/cli/dist/main.js"
   },

@@ -1,0 +1,13 @@
+{
+  "name": "@knotplane/rpc",
+  "version": "0.0.1",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": { "prepack": "tsc -b" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./routing": { "types": "./dist/routing.d.ts", "default": "./dist/routing.js" },
+    "./discord": { "types": "./dist/discord.d.ts", "default": "./dist/discord.js" }
+  },
+  "types": "./dist/index.d.ts"
+}

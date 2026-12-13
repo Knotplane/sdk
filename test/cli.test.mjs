@@ -86,6 +86,25 @@ test("generate emits raw and typed service bindings without adding them to the r
   assert.match(generated, /privateService\("backend", 3000\)/);
 });
 
+test("generate emits only an allowed typed RPC client and never runtime credentials", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-rpc-generated-"));
+  const config = {
+    name: "rpc-graph",
+    services: {
+      bot: { image: "bot:local", rpc: { port: 3100, versions: { v1: { getGuild: { input: ["string"], output: { nullable: { object: { id: "string" } } }, routing: ["route"] }, privateMethod: { input: [], output: "null" } } } } },
+      api: { kind: "web", image: "api:local", port: 3000, rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["getGuild"] } } },
+    },
+  };
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify(config), "utf8");
+  runCli(directory, "generate", "knotplane.config.json", "--service", "api", "--out", "rpc.generated.ts");
+  const generated = await readFile(join(directory, "rpc.generated.ts"), "utf8");
+  assert.match(generated, /import \{ rpcClient \} from "@knotplane\/rpc"/);
+  assert.match(generated, /"BOT": rpcClient\("BOT", \{ service: "bot", version: "v1", methods:/);
+  assert.match(generated, /getGuild/);
+  assert.doesNotMatch(generated, /privateMethod/);
+  assert.doesNotMatch(generated, /KNOTPLANE_RPC|auditKey|"keys"/);
+});
+
 test("generate omits legacy web names that cannot be reached through private DNS", async () => {
   const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-legacy-network-"));
   const config = {
@@ -189,7 +208,72 @@ test("deploy applies a cyclic private-service graph as one validated Change in d
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("deploy and plan forward validated preDeploy argv without a shell string", async () => {
+test("deploy applies an acyclic RPC provider and caller as one Change in development", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-rpc-deploy-"));
+  const file = join(directory, "knotplane.config.json");
+  await writeFile(file, JSON.stringify({
+    name: "rpc-graph",
+    environment: "development",
+    services: {
+      bot: { image: "bot:local", rpc: { port: 3100, versions: { v1: { getGuild: { input: ["string"], output: "null" } } } } },
+      api: { kind: "web", image: "api:local", port: 3000, rpcBindings: { BOT: { service: "bot", version: "v1", methods: ["getGuild"] } } },
+    },
+  }), "utf8");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let stateCalls = 0;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, method: options.method, body: options.body });
+    if (url.pathname.endsWith("/state")) {
+      stateCalls += 1;
+      return Response.json(stateCalls === 1
+        ? { agentOnline: true, projects: [], environments: [], resources: [], services: [] }
+        : { agentOnline: true, projects: [{ id: "project", name: "rpc-graph" }], environments: [], resources: [], services: [] });
+    }
+    if (url.pathname.endsWith("/projects")) return Response.json({ id: "project", name: "rpc-graph" });
+    if (url.pathname.endsWith("/environments")) return Response.json({ id: "environment", projectId: "project", name: "development", protected: false });
+    if (url.pathname.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change/apply")) return Response.json({ id: "change", environmentId: "environment", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (url.pathname.endsWith("/changes/change")) return Response.json({ id: "change", environmentId: "environment", status: "applied", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["deploy", file, "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/projects", "/api/v1/state", "/api/v1/environments", "/api/v1/changes", "/api/v1/changes/change/apply", "/api/v1/changes/change"]);
+    const plan = JSON.parse(calls[4].body);
+    assert.deepEqual(plan.services.map((service) => service.name), ["bot", "api"]);
+    assert.equal(plan.services.find((service) => service.name === "bot").rpc.port, 3100);
+    assert.deepEqual(plan.services.find((service) => service.name === "api").rpcBindings, { BOT: { service: "bot", version: "v1", methods: ["getGuild"] } });
+    assert.equal(calls.some((call) => call.path.includes("/services")), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("protected RPC binding removal stages one Change without applying it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-rpc-protected-"));
+  const file = join(directory, "knotplane.config.json");
+  await writeFile(file, JSON.stringify({
+    name: "rpc-prod",
+    environment: "production",
+    services: { api: { kind: "web", image: "api:local", port: 3000, rpcBindings: {} } },
+  }), "utf8");
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    calls.push({ path: url.pathname, body: options.body });
+    if (url.pathname.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "rpc-prod" }], environments: [{ id: "environment", projectId: "project", name: "production", protected: true }], resources: [], services: [] });
+    if (url.pathname.endsWith("/changes")) return Response.json({ id: "change", environmentId: "environment", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    await main(["deploy", file, "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/state", "/api/v1/state", "/api/v1/changes"]);
+    assert.deepEqual(JSON.parse(calls[2].body).services[0].rpcBindings, {});
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("HTTP-only deploy remains direct and preserves omitted existing RPC declarations", async () => {
   const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-predeploy-"));
   const file = join(directory, "knotplane.config.json");
   await writeFile(file, JSON.stringify({
@@ -205,18 +289,21 @@ test("deploy and plan forward validated preDeploy argv without a shell string", 
     calls.push({ path: url.pathname, method: options.method, body: options.body });
     if (url.pathname.endsWith("/state")) {
       stateCalls += 1;
-      return Response.json({ agentOnline: true, projects: stateCalls > 1 ? [{ id: "project", name: "hooks" }] : [], environments: stateCalls > 2 ? [{ id: "environment", projectId: "project", name: "development", protected: false }] : [], resources: [], services: [] });
+      return Response.json({ agentOnline: true, projects: stateCalls > 1 ? [{ id: "project", name: "hooks" }] : [], environments: stateCalls > 2 ? [{ id: "environment", projectId: "project", name: "development", protected: false }] : [], resources: [], services: stateCalls > 2 ? [{ id: "service", environmentId: "environment", name: "api", rpc: { port: 3100, versions: { v1: { getStats: { input: [], output: "null" } } } }, desired: "running", state: "running", containerId: "container", lastError: null, operationId: null }] : [] });
     }
     if (url.pathname.endsWith("/projects")) return Response.json({ id: "project", name: "hooks" });
     if (url.pathname.endsWith("/environments")) return Response.json({ id: "environment", projectId: "project", name: "development", protected: false });
-    if (url.pathname.endsWith("/services")) return Response.json({ serviceId: "service", operationId: "operation" });
+    if (url.pathname.endsWith("/services/service/deploy")) return Response.json({ serviceId: "service", operationId: "operation" });
     if (url.pathname.endsWith("/operations/operation")) return Response.json({ id: "operation", serviceId: "service", state: "succeeded", error: null });
     throw new Error(`Unexpected request: ${url.pathname}`);
   };
   try {
     await main(["deploy", file, "--url", "http://control.test/api/v1"]);
-    const deployment = calls.find((call) => call.path.endsWith("/services"));
+    const deployment = calls.find((call) => call.path.endsWith("/services/service/deploy"));
     assert.deepEqual(JSON.parse(deployment.body).preDeploy, []);
+    assert.equal(Object.hasOwn(JSON.parse(deployment.body), "rpc"), false);
+    assert.equal(Object.hasOwn(JSON.parse(deployment.body), "rpcBindings"), false);
+    assert.equal(calls.some((call) => call.path.endsWith("/changes")), false);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -430,6 +517,85 @@ test("platform CLI resolves an environment and prints an approval command withou
   } finally { globalThis.fetch = originalFetch; process.stdout.write = originalWrite; }
 });
 
+test("platform CLI accepts the underscore RPC planner action", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const lines = [];
+  process.stdout.write = (value) => { lines.push(String(value)); return true; };
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development", protected: false }], resources: [], services: [] });
+    if (path.endsWith("/platform/mcp/ai_propose")) {
+      assert.deepEqual(JSON.parse(options.body), { environmentId: "environment", request: "create valkey resource ai-cache" });
+      return Response.json({ id: "change", status: "validated" });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await main(["platform", "mcp", "ai_propose", "--environment", "development", "--project", "sample", "--data", '{"request":"create valkey resource ai-cache"}', "--url", "http://control.test/api/v1"]);
+    assert.match(lines.join(""), /"validated"/);
+  } finally { globalThis.fetch = originalFetch; process.stdout.write = originalWrite; }
+});
+
+test("RPC CLI plans declarations and reads receiver usage without direct mutation", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const lines = [];
+  process.stdout.write = (value) => { lines.push(String(value)); return true; };
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development", protected: false }], resources: [], services: [{ id: "service", environmentId: "environment", name: "api", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }] });
+    if (path.endsWith("/services/service/rpc/plan")) {
+      assert.deepEqual(JSON.parse(options.body), { rpc: null, rpcBindings: null });
+      return Response.json({ id: "change", status: "validated" });
+    }
+    if (path.endsWith("/services/service/rpc/usage")) return Response.json({ items: [{ caller: "api", target: "bot", version: "v1", method: "getGuild", outcome: "ok", count: 1, durationMs: 4 }] });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await main(["rpc", "plan", "api", "--environment", "development", "--project", "sample", "--data", '{"rpc":null,"rpcBindings":null}', "--url", "http://control.test/api/v1"]);
+    await main(["rpc", "usage", "api", "--environment", "development", "--project", "sample", "--url", "http://control.test/api/v1"]);
+    assert.match(lines.join(""), /getGuild/);
+  } finally { globalThis.fetch = originalFetch; process.stdout.write = originalWrite; }
+});
+
+test("CLI forwards sandbox artifacts, explicit session previews, and app-tool aliases", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  process.stdout.write = () => true;
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    calls.push({ path: url.pathname, body });
+    if (url.pathname.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development", protected: false }], resources: [], services: [] });
+    if (url.pathname.endsWith("/sessions/sandbox")) return Response.json({ id: "run", status: "succeeded", startedAt: 1, completedAt: 2, durationMs: 1, output: { command: ["npm", "run", "build"], stdout: "", exitCode: 0, artifactPath: "sandbox-results/run.log", artifacts: ["dist/index.html"] }, error: null });
+    if (url.pathname.endsWith("/sessions/preview")) return Response.json({ sessionId: "session", siteId: "site", revision: 1, urlPath: "/sites/site/", expiresAt: 9 });
+    if (url.pathname.endsWith("/app-tools/list")) return Response.json([]);
+    if (url.pathname.endsWith("/app-tools/create")) return Response.json({ id: "tool", status: "active" });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  try {
+    const common = ["--environment", "development", "--project", "sample", "--url", "http://control.test/api/v1"];
+    await main(["sandbox", ...common, "--data", '{"sessionId":"session","command":["npm","run","build"]}']);
+    await main(["sandbox", ...common, "--data", '{"sessionId":"session","command":["npm","run","build"],"artifacts":["dist/index.html"]}']);
+    await main(["session", "preview", ...common, "--data", '{"sessionId":"session","paths":["dist/index.html"]}']);
+    await main(["tool", "list", ...common]);
+    await main(["app-tool", "create", ...common, "--data", '{"name":"guild-read","workerId":"worker","targetDomain":"documents","targetAction":"get","targetResourceId":"documents","expiresAt":1893456000000}']);
+    const requests = calls.filter((call) => call.path.includes("/platform/"));
+    assert.deepEqual(requests.map((call) => call.path), [
+      "/api/v1/platform/sessions/sandbox", "/api/v1/platform/sessions/sandbox", "/api/v1/platform/sessions/preview", "/api/v1/platform/app-tools/list", "/api/v1/platform/app-tools/create",
+    ]);
+    assert.deepEqual(requests[0].body.artifacts, []);
+    assert.deepEqual(requests[1].body.artifacts, ["dist/index.html"]);
+    assert.deepEqual(requests[2].body.paths, ["dist/index.html"]);
+    assert.equal(requests.every((call) => call.body.environmentId === "environment"), true);
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("MCP CLI defaults to read-only tools and forwards only declared inspect calls", async () => {
   const received = [];
   const server = createServer(async (request, response) => {
@@ -487,4 +653,39 @@ test("MCP CLI defaults to read-only tools and forwards only declared inspect cal
   assert.match(replies.find((reply) => reply.id === 4).error.message, /Unknown Knotplane MCP tool/);
   assert.equal(received.filter((entry) => entry.path === "/api/v1/platform/mcp/inspect").length, 1);
   assert.equal(received.some((entry) => entry.path === "/api/v1/platform/mcp/propose"), false);
+});
+
+test("MCP AI change planning is opt-in and validates its one request field", async () => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    received.push({ path: request.url, body });
+    const send = (value) => { response.setHeader("content-type", "application/json"); response.end(JSON.stringify(value)); };
+    if (request.url === "/api/v1/state") return send({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [] });
+    if (request.url === "/api/v1/platform/mcp/list") return send([{ name: "knotplane_ai_changes_plan", description: "AI", action: "ai.propose", readOnly: false }]);
+    if (request.url === "/api/v1/platform/mcp/ai_propose") return send({ id: "change", status: "validated" });
+    response.statusCode = 404; return send({ error: "not found" });
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/v1`;
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-ai-mcp-"));
+  const sessionFile = join(directory, "session.json"); await writeFile(sessionFile, JSON.stringify({ url, cookie: "kp_session=test" }), "utf8");
+  const child = spawn(process.execPath, [cli, "mcp", "--environment", "development", "--project", "sample", "--allow-propose", "--url", url], { cwd: directory, env: { ...process.env, KNOTPLANE_SESSION_FILE: sessionFile }, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = ""; child.stdout.setEncoding("utf8"); child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stdin.end([
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "knotplane_ai_changes_plan", arguments: { request: "create postgresql resource reports" } } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "knotplane_ai_changes_plan", arguments: { request: "secret value" } } }),
+  ].join("\n") + "\n");
+  await once(child, "close"); await new Promise((resolve) => server.close(resolve));
+  const replies = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(replies.find((reply) => reply.id === 2).result.tools[0].inputSchema.required, ["request"]);
+  assert.match(replies.find((reply) => reply.id === 4).error.message, /secret material/);
+  assert.equal(received.filter((entry) => entry.path === "/api/v1/platform/mcp/ai_propose").length, 1);
+  assert.deepEqual(received.find((entry) => entry.path === "/api/v1/platform/mcp/ai_propose").body, { environmentId: "environment", request: "create postgresql resource reports" });
 });

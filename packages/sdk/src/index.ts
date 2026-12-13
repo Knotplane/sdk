@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
 import { createClient, type RedisClientType } from "redis";
-import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, GitSource, Operation, ProjectState, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
+import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, GitSource, Operation, ProjectState, RPCBinding, RPCContract, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
 
-export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection } from "@knotplane/core";
+export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, RPCBinding, RPCContract } from "@knotplane/core";
 
 /** Metadata only. Backup contents and encryption material never leave the Control Plane. */
 export type BackupJob = {
@@ -26,6 +26,8 @@ export type BackupJob = {
 };
 
 export type ControlState = ProjectState & { backups?: BackupJob[] };
+export type RPCUsageItem = { caller: string; target: string; version: string; method: string; outcome: "ok" | "denied" | "invalid_input" | "invalid_output" | "timeout" | "saturated" | "unavailable" | "error" | "partial"; count: number; durationMs: number };
+export type ServiceRPCPlan = { rpc?: RPCContract | null; rpcBindings?: Readonly<Record<string, RPCBinding>> | null };
 
 export class KnotplaneApiError extends Error {
   readonly status: number;
@@ -34,6 +36,7 @@ export class KnotplaneApiError extends Error {
 
 type SessionStore = { load(): Promise<string | null>; save(value: string | null): Promise<void> };
 type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string };
+const platformRoutePattern = /^[a-z][A-Za-z0-9_-]{0,62}$/;
 
 /** The public domains exposed by the P1D–P2 platform gateway. */
 export type PlatformDomain =
@@ -42,7 +45,7 @@ export type PlatformDomain =
   | "queues" | "cron" | "mail" | "actors" | "workflows" | "templates"
   | "policies" | "pitr" | "alerts"
   | "workers" | "sessions" | "functions" | "usage" | "bindings"
-  | "scale" | "plugins" | "mcp";
+  | "app-tools" | "scale" | "plugins" | "mcp";
 
 export type PlatformApproval = { id: string; specHash: string; expiresAt: number };
 export type PlatformApprovalRequired = { approvalRequired: true; approval: PlatformApproval };
@@ -61,6 +64,101 @@ export type PlatformDomainClient = {
   approve<T = unknown>(action: string, approval: PlatformApproval): Promise<T>;
 };
 
+export type SandboxRunInput = {
+  sessionId: string;
+  command: readonly string[];
+  /** New, workspace-relative output paths. Defaults to no requested output files. */
+  artifacts?: readonly string[];
+  timeoutMs?: number;
+  memoryMB?: number;
+  cpuMillis?: number;
+  pids?: number;
+  outputBytes?: number;
+};
+export type SandboxRunOutput = {
+  command: string[];
+  stdout: string;
+  exitCode: number | null;
+  /** The workspace-relative bounded stdout log written for every run. */
+  artifactPath: string;
+  /** Requested output files that the successful sandbox actually produced. */
+  artifacts: string[];
+};
+export type SandboxRunResult = {
+  id: string;
+  status: "succeeded" | "failed" | "timed_out" | string;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number | null;
+  output: SandboxRunOutput | null;
+  error: string | null;
+};
+export type SessionPreviewInput = {
+  sessionId: string;
+  /** Explicit static files to publish after a sandbox run, including index.html. */
+  paths: readonly string[];
+};
+export type SessionPreview = { sessionId: string; siteId: string; revision: number; urlPath: string; expiresAt: number };
+export type RuntimeUsageInput = {
+  since?: number;
+  limit?: number;
+  sessionId?: string;
+  /** `usage/list` only: opt into the richer report while retaining its legacy default. */
+  detail?: boolean;
+};
+export type AppToolTarget =
+  | { targetDomain: "databases"; targetAction: "select" | "getRow" | "export" }
+  | { targetDomain: "documents" | "buckets"; targetAction: "get" | "export" };
+export type AppToolDefinition = AppToolTarget & {
+  id: string;
+  name: string;
+  workerId: string;
+  sourceGroupId: string;
+  targetResourceId: string;
+  status: "active" | "revoked";
+  expiresAt: number;
+  createdAt: number;
+};
+export type CreateAppToolInput = AppToolTarget & {
+  name: string;
+  workerId: string;
+  targetResourceId: string;
+  expiresAt: number;
+};
+export type DataSchema = Record<string, "string" | "number" | "boolean" | "object" | "array" | "null">;
+export type DataTableDefinition = { table: string; schema: DataSchema; indexes?: readonly string[] };
+export type DocumentCollectionDefinition = { collection: string; schema: DataSchema; indexes?: readonly string[] };
+export type DataQuery = { resourceId: string; table?: string; collection?: string; where?: Record<string, string | number | boolean | null>; limit?: number };
+export type PlatformResources = {
+  sessions: {
+    sandbox(input: SandboxRunInput): Promise<PlatformResult<SandboxRunResult>>;
+    preview(input: SessionPreviewInput): Promise<PlatformResult<SessionPreview>>;
+    files(input: { sessionId: string; fileAction: "list" | "read" | "write" | "delete"; path?: string; content?: string; expectedRevision?: number }): Promise<PlatformResult<unknown>>;
+    usage(input?: RuntimeUsageInput): Promise<PlatformResult<unknown>>;
+    usageReport(input?: Omit<RuntimeUsageInput, "detail">): Promise<PlatformResult<unknown>>;
+    usageRuns(input?: Omit<RuntimeUsageInput, "detail">): Promise<PlatformResult<unknown>>;
+  };
+  databases: {
+    createTable(input: { resourceId: string } & DataTableDefinition): Promise<PlatformResult<unknown>>;
+    putRow(input: { resourceId: string; table: string; id: string; value: Record<string, unknown>; expectedRevision?: number }): Promise<PlatformResult<unknown>>;
+    queryRows(input: DataQuery & { table: string }): Promise<PlatformResult<unknown>>;
+    transaction(input: { resourceId: string; operations: readonly Record<string, unknown>[] }): Promise<PlatformResult<unknown>>;
+  };
+  documents: {
+    createCollection(input: { resourceId: string } & DocumentCollectionDefinition): Promise<PlatformResult<unknown>>;
+    put(input: { resourceId: string; collection?: string; key: string; value: Record<string, unknown>; expectedRevision?: number }): Promise<PlatformResult<unknown>>;
+    query(input: DataQuery & { collection?: string }): Promise<PlatformResult<unknown>>;
+    batch(input: { resourceId: string; operations: readonly Record<string, unknown>[] }): Promise<PlatformResult<unknown>>;
+  };
+  /** Named, capability-constrained application tools, implemented by app-tools. */
+  tools: {
+    list(): Promise<PlatformResult<AppToolDefinition[]>>;
+    create(input: CreateAppToolInput): Promise<PlatformResult<AppToolDefinition>>;
+    revoke(input: { toolId: string }): Promise<PlatformResult<AppToolDefinition>>;
+    invoke(input: { toolId: string; input: Record<string, unknown> }): Promise<PlatformResult<unknown>>;
+  };
+};
+
 /** Typed named entry points mirror the Platform resource families. */
 export type PlatformApi = {
   scope: PlatformScope;
@@ -69,6 +167,8 @@ export type PlatformApi = {
   queues: PlatformDomainClient; cron: PlatformDomainClient; mail: PlatformDomainClient; actors: PlatformDomainClient; workflows: PlatformDomainClient; templates: PlatformDomainClient;
   policies: PlatformDomainClient; pitr: PlatformDomainClient; alerts: PlatformDomainClient;
   workers: PlatformDomainClient; sessions: PlatformDomainClient; functions: PlatformDomainClient; usage: PlatformDomainClient; bindings: PlatformDomainClient;
+  /** The app-tools gateway; named tools are exposed on platformResources().tools. */
+  appTools: PlatformDomainClient;
   scale: PlatformDomainClient; plugins: PlatformDomainClient; mcp: PlatformDomainClient;
 };
 
@@ -87,6 +187,7 @@ export class PlatformCapabilityClient {
     this.capability = capability;
   }
   async call<T = unknown>(domain: PlatformDomain, action: string, input: Omit<PlatformRequest, "environmentId" | "groupId" | "audience"> = {}): Promise<T> {
+    validatePlatformRoute(domain, action);
     return platformFetch<T>(this.baseUrl, domain, action, {
       ...input,
       environmentId: this.capability.environmentId,
@@ -126,6 +227,10 @@ export class ControlClient {
   async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
   async deployService(environmentId: string, name: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json("/services", { method: "POST", body: { environmentId, name, ...spec }, idempotencyKey: randomUUID() }); }
   async updateService(serviceId: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/deploy`, { method: "POST", body: spec, idempotencyKey: randomUUID() }); }
+  /** Plans an RPC contract/binding update while preserving every other service field. */
+  async planServiceRPC(serviceId: string, plan: ServiceRPCPlan): Promise<Change> { return this.json(`/services/${encodeURIComponent(serviceId)}/rpc/plan`, { method: "POST", body: plan, idempotencyKey: randomUUID() }); }
+  /** Aggregated, redacted method usage for a receiver service. */
+  async serviceRPCUsage(serviceId: string): Promise<{ items: RPCUsageItem[] }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rpc/usage`); }
   async rollback(serviceId: string): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rollback`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
   async planChange(change: ChangeRequest): Promise<Change> { return this.json("/changes", { method: "POST", body: change, idempotencyKey: randomUUID() }); }
   async change(id: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}`); }
@@ -166,6 +271,7 @@ export class ControlClient {
    * return an approval record that must be submitted explicitly with approvePlatform.
    */
   async platform<T = unknown>(domain: PlatformDomain, action: string, input: PlatformRequest): Promise<PlatformResult<T>> {
+    validatePlatformRoute(domain, action);
     const response = await this.request(`/platform/${encodeURIComponent(domain)}/${encodeURIComponent(action)}`, { method: "POST", body: input, idempotencyKey: randomUUID() });
     if (response.status === 202) return await response.json() as PlatformApprovalRequired;
     if (!response.ok) await this.throwFor(response);
@@ -184,7 +290,7 @@ export class ControlClient {
     if (isPlatformApprovalRequired(result)) throw new KnotplaneApiError(409, "A read request unexpectedly requires approval");
     return result.groups;
   }
-  async createGroup(environmentId: string, input: { name: string; expiresAt?: number; pinned?: boolean }): Promise<PlatformGroup> {
+  async createGroup(environmentId: string, input: { name: string; expiresAt?: number; pinned?: boolean; maxResources?: number }): Promise<PlatformGroup> {
     return this.platformValue("groups", "create", { environmentId, ...input });
   }
   async issueCapability(environmentId: string, groupId: string, input: { audience: string; operations: string[]; expiresAt: number }): Promise<PlatformGrant & { token: string }> {
@@ -216,7 +322,41 @@ export class ControlClient {
       queues: make("queues"), cron: make("cron"), mail: make("mail"), actors: make("actors"), workflows: make("workflows"), templates: make("templates"),
       policies: make("policies"), pitr: make("pitr"), alerts: make("alerts"),
       workers: make("workers"), sessions: make("sessions"), functions: make("functions"), usage: make("usage"), bindings: make("bindings"),
-      scale: make("scale"), plugins: make("plugins"), mcp: make("mcp"),
+      appTools: make("app-tools"), scale: make("scale"), plugins: make("plugins"), mcp: make("mcp"),
+    };
+  }
+  /** Named helpers for the bounded P2 platform APIs. Writes keep approval
+   * explicit by returning PlatformApprovalRequired in protected environments. */
+  platformResources(scope: PlatformScope): PlatformResources {
+    if (!scope.environmentId) throw new Error("Platform scope needs an environment ID");
+    const input = (value: Record<string, unknown>) => ({ ...value, ...scope }) as PlatformRequest;
+    return {
+      sessions: {
+        sandbox: (value) => this.platform<SandboxRunResult>("sessions", "sandbox", input({ ...value, command: [...value.command], artifacts: [...(value.artifacts ?? [])] })),
+        preview: (value) => this.platform<SessionPreview>("sessions", "preview", input({ ...value, paths: [...value.paths] })),
+        files: (value) => this.platform("sessions", "files", input(value)),
+        usage: (value = {}) => this.platform("usage", "list", input(value)),
+        usageReport: (value = {}) => this.platform("usage", "report", input(value)),
+        usageRuns: (value = {}) => this.platform("usage", "runs", input(value)),
+      },
+      databases: {
+        createTable: (value) => this.platform("databases", "createTable", input({ ...value, indexes: value.indexes === undefined ? undefined : [...value.indexes] })),
+        putRow: (value) => this.platform("databases", "putRow", input(value)),
+        queryRows: (value) => this.platform("databases", "queryRows", input(value)),
+        transaction: (value) => this.platform("databases", "transaction", input({ ...value, operations: [...value.operations] })),
+      },
+      documents: {
+        createCollection: (value) => this.platform("documents", "createCollection", input({ ...value, indexes: value.indexes === undefined ? undefined : [...value.indexes] })),
+        put: (value) => this.platform("documents", "put", input(value)),
+        query: (value) => this.platform("documents", "query", input(value)),
+        batch: (value) => this.platform("documents", "batch", input({ ...value, operations: [...value.operations] })),
+      },
+      tools: {
+        list: () => this.platform<AppToolDefinition[]>("app-tools", "list", input({})),
+        create: (value) => this.platform<AppToolDefinition>("app-tools", "create", input(value)),
+        revoke: (value) => this.platform<AppToolDefinition>("app-tools", "revoke", input(value)),
+        invoke: (value) => this.platform("app-tools", "invoke", input(value)),
+      },
     };
   }
   private async json<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -241,7 +381,12 @@ export function isPlatformApprovalRequired(value: unknown): value is PlatformApp
   return Boolean(value && typeof value === "object" && (value as { approvalRequired?: unknown }).approvalRequired === true);
 }
 
+function validatePlatformRoute(domain: string, action: string): void {
+  if (!platformRoutePattern.test(domain) || !platformRoutePattern.test(action)) throw new Error("Platform route is invalid");
+}
+
 async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action: string, input: PlatformRequest, token: string): Promise<T> {
+  validatePlatformRoute(domain, action);
   if (!/^kp_cap_[A-Za-z0-9_-]{20,}$/.test(token)) throw new Error("Knotplane capability token is invalid");
   const response = await fetch(`${baseUrl}/platform/${encodeURIComponent(domain)}/${encodeURIComponent(action)}`, {
     method: "POST",
@@ -255,7 +400,7 @@ async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action:
   return await response.json() as T;
 }
 
-export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; limits?: ServiceLimits };
+export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; rpc?: RPCContract; rpcBindings?: Readonly<Record<string, RPCBinding>>; limits?: ServiceLimits };
 
 export type ServiceClient = { readonly origin: string; fetch(path: string, init?: RequestInit): Promise<Response> };
 const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

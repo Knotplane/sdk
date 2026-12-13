@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "./packages/core" },
+    { "path": "./packages/rpc" },
     { "path": "./packages/config" },
     { "path": "./packages/sdk" },
     { "path": "./packages/drizzle" },

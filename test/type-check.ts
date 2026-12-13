@@ -1,5 +1,6 @@
 import { bindings, privateService } from "@knotplane/sdk";
 import type { ChangeRequest, ProjectState } from "@knotplane/core";
+import { rpcClient, type RPCContract } from "@knotplane/rpc";
 
 const env = bindings({ DB: "postgresql", CACHE: "valkey" } as const, {
   KNOTPLANE_BINDINGS: JSON.stringify({ DB: "postgresql", CACHE: "valkey" }),
@@ -31,6 +32,23 @@ void preDeployProject;
 declare const state: ProjectState;
 const memoryLimit: number | undefined = state.services[0]?.limits?.memoryMB;
 void memoryLimit;
+
+// Equivalent to a generated caller Binding: it has only the declared methods,
+// and preserves argument and output types without containing any runtime key.
+const botContract = {
+  getGuild: { input: ["string"], output: { nullable: { object: { id: "string", name: "string" } } }, routing: ["route"] },
+  getStats: { input: [], output: { object: { guilds: "number" } }, routing: ["shard", "broadcast"] },
+} as const satisfies RPCContract;
+const bot = rpcClient("BOT", { service: "bot", version: "v1", methods: botContract } as const);
+const guild = bot.getGuild("123");
+const stats = bot.shard(2).getStats();
+const broadcastStats = bot.broadcast().getStats();
+void guild;
+void stats;
+void broadcastStats;
+
+// @ts-expect-error Generated bindings never surface methods that were not allowed.
+void bot.deleteGuild;
 
 // @ts-expect-error Binding aliases are exact and unknown aliases are rejected.
 void env.MISSING;

@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { validateProject } from "@knotplane/config";
 import type { ChangeRequest, Environment, ProjectDefinition, ProjectState } from "@knotplane/core";
-import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type ControlState, type PlatformDomain, type PlatformRequest, type ServiceDeployment } from "@knotplane/sdk";
+import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type ControlState, type PlatformDomain, type PlatformRequest, type ServiceDeployment, type ServiceRPCPlan } from "@knotplane/sdk";
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
 type SessionFile = { url: string; cookie: string };
@@ -32,6 +32,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "preview": await commandPreview(args); return;
     case "close": await commandClose(args); return;
     case "git": await commandGit(args); return;
+    case "rpc": await commandRPC(args); return;
     case "platform": await commandPlatform(args); return;
     case "group": await commandPlatformAlias(args, "groups"); return;
     case "grant": await commandPlatformAlias(args, "grants"); return;
@@ -50,8 +51,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "workflow": await commandPlatformAlias(args, "workflows"); return;
     case "actor": await commandPlatformAlias(args, "actors"); return;
     case "scale": await commandPlatformAlias(args, "scale"); return;
+    case "tool": case "app-tool": await commandPlatformAlias(args, "app-tools"); return;
     case "recovery": await commandRecovery(args); return;
     case "mcp": await commandMcp(args); return;
+    case "sandbox": await commandPlatformRequest(args, "sessions", "sandbox", args.positionals); return;
+    case "usage": await commandPlatformRequest(args, "usage", "list", args.positionals); return;
     case "generate": await commandGenerate(args); return;
     case "help": case undefined: printHelp(); return;
     default: throw new Error(`Unknown command: ${args.command}`);
@@ -173,11 +177,11 @@ async function commandDeploy(args: ParsedArgs): Promise<void> {
     process.stdout.write(`Staged ${change.id}. Review it with knotplane changes show ${change.id}, then approve and apply.\n`);
     return;
   }
-  if (hasServiceBindingCycle(config)) {
+  if (hasServiceBindingCycle(config) || hasRPCDeploymentConfiguration(config)) {
     const change = await client.planChange(configChange(config, environment.id));
     await client.actOnChange(change.id, "apply", change.specHash);
     await waitForAppliedChange(client, change.id);
-    process.stdout.write(`Applied ${change.id}. Cyclic private-service references were deployed together.\n`);
+    process.stdout.write(`Applied ${change.id}. Service bindings and RPC declarations were deployed together.\n`);
     return;
   }
   let refreshed = await client.state();
@@ -399,10 +403,31 @@ async function commandGit(args: ParsedArgs): Promise<void> {
   process.stdout.write(JSON.stringify(connection, null, 2) + "\n");
 }
 
+/** Plans only a service's RPC contract/bindings; ordinary Change approval and
+ * apply still govern protected Environments. `null` removes that declaration. */
+async function commandRPC(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0];
+  const name = args.positionals[1];
+  if (action !== "plan" && action !== "usage") throw new Error("Usage: knotplane rpc <plan|usage> <service-name> --environment <name-or-id>");
+  if (!name || args.positionals.length > 2) throw new Error(`Usage: knotplane rpc ${action} <service-name> --environment <name-or-id>`);
+  const client = await clientFor(args);
+  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+  if (action === "usage") {
+    if (getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined || hasFlag(args, "stdin")) throw new Error("RPC usage does not accept input data");
+    process.stdout.write(JSON.stringify(await client.serviceRPCUsage(service.id), null, 2) + "\n");
+    return;
+  }
+  const raw = await platformInput(args);
+  if (Object.keys(raw).some((key) => key !== "rpc" && key !== "rpcBindings")) throw new Error("RPC plan accepts only rpc and rpcBindings");
+  if (raw.rpc !== undefined && raw.rpc !== null && (typeof raw.rpc !== "object" || Array.isArray(raw.rpc))) throw new Error("rpc must be an object or null");
+  if (raw.rpcBindings !== undefined && raw.rpcBindings !== null && (typeof raw.rpcBindings !== "object" || Array.isArray(raw.rpcBindings))) throw new Error("rpcBindings must be an object or null");
+  process.stdout.write(JSON.stringify(await client.planServiceRPC(service.id, raw as ServiceRPCPlan), null, 2) + "\n");
+}
+
 const platformDomains = new Set<PlatformDomain>([
   "groups", "grants", "databases", "documents", "buckets", "sites", "snapshots",
   "queues", "cron", "mail", "actors", "workflows", "templates", "policies", "pitr",
-  "alerts", "workers", "sessions", "functions", "usage", "bindings", "scale", "plugins", "mcp",
+  "alerts", "workers", "sessions", "functions", "usage", "bindings", "app-tools", "scale", "plugins", "mcp",
 ]);
 
 async function commandPlatformAlias(args: ParsedArgs, domain: PlatformDomain): Promise<void> {
@@ -424,7 +449,7 @@ async function commandPlatform(args: ParsedArgs): Promise<void> {
 
 async function commandPlatformRequest(args: ParsedArgs, domain: PlatformDomain, action: string, ignored: string[]): Promise<void> {
   if (ignored.length > 0) throw new Error("Platform request values must be passed with --data, --file, or --stdin");
-  if (!/^[a-z][A-Za-z0-9-]{0,62}$/.test(action)) throw new Error("Platform action is invalid");
+  if (!/^[a-z][A-Za-z0-9_-]{0,62}$/.test(action)) throw new Error("Platform action is invalid");
   const environmentSelector = getFlag(args, "environment");
   if (!environmentSelector) throw new Error("--environment is required for platform operations");
   const client = await clientFor(args);
@@ -436,7 +461,12 @@ async function commandPlatformRequest(args: ParsedArgs, domain: PlatformDomain, 
   if (approvalId !== undefined && (getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined || hasFlag(args, "stdin"))) {
     throw new Error("An approval request cannot include --data, --file, or --stdin; the reviewed request is stored server-side");
   }
-  const input = approvalId === undefined ? await platformInput(args) : {};
+  const supplied = approvalId === undefined ? await platformInput(args) : {};
+  // Keep the pre-artifact sandbox command shape usable while making the
+  // bounded no-output choice explicit to the Platform API.
+  const input = domain === "sessions" && action === "sandbox" && supplied.artifacts === undefined
+    ? { ...supplied, artifacts: [] }
+    : supplied;
   const request: PlatformRequest = { ...input, environmentId: environment.id, ...(groupId === undefined ? {} : { groupId }) };
   const result = approvalId === undefined
     ? await client.platform(domain, action, request)
@@ -542,7 +572,26 @@ function mcpInputSchema(action: string | undefined): Record<string, unknown> {
       additionalProperties: false,
     };
   }
+  if (action === "ai.propose") {
+    return {
+      type: "object",
+      properties: { request: { type: "string", minLength: 1, maxLength: 4096 } },
+      required: ["request"],
+      additionalProperties: false,
+    };
+  }
   return { type: "object", additionalProperties: false };
+}
+
+function aiProposalInput(input: Record<string, unknown>): { request: string } {
+  if (Object.keys(input).length !== 1 || typeof input.request !== "string")
+    throw new Error("AI Change plan requires exactly one string request");
+  const request = input.request.trim();
+  if (!request || Buffer.byteLength(request) > 4 * 1024)
+    throw new Error("AI Change plan request must contain 1 to 4096 bytes");
+  if (/\b(?:secret|password|token|credential|authorization|api[ _-]?key)\b/i.test(request))
+    throw new Error("AI Change plan request cannot contain secret material");
+  return { request };
 }
 
 async function callMcpTool(client: ControlClient, environmentId: string, groupId: string | undefined, name: string, input: Record<string, unknown>): Promise<unknown> {
@@ -558,6 +607,11 @@ async function callMcpTool(client: ControlClient, environmentId: string, groupId
     if (isPlatformApprovalRequired(result)) return { approvalRequired: true, approval: result.approval };
     return result;
   }
+  if (name === "knotplane_ai_changes_plan") {
+    const result = await client.platform("mcp", "ai_propose", { ...shared, ...aiProposalInput(input) });
+    if (isPlatformApprovalRequired(result)) return { approvalRequired: true, approval: result.approval };
+    return result;
+  }
   throw new Error("Unknown Knotplane MCP tool");
 }
 
@@ -568,14 +622,16 @@ async function commandGenerate(args: ParsedArgs): Promise<void> {
   const resources = config.resources ?? {};
   const resourceBindings = Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string");
   const serviceBindings = Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]);
+  const rpcBindings = rpcBindingsForService(config, service);
   const privateWebServices = Object.entries(config.services)
     .filter(([name, definition]) => name !== getConfigServiceName(config, service) && definition.kind === "web" && isPrivateDnsServiceName(name))
     .map(([name, definition]) => [name, definition.port] as const);
   const lines = [
     "// Generated by knotplane generate. Do not edit.",
     serviceBindings.length > 0 && privateWebServices.length > 0 ? "import { bindings, privateService, service, serviceOrigin } from \"@knotplane/sdk\";" : serviceBindings.length > 0 ? "import { bindings, service, serviceOrigin } from \"@knotplane/sdk\";" : privateWebServices.length > 0 ? "import { bindings, privateService } from \"@knotplane/sdk\";" : "import { bindings } from \"@knotplane/sdk\";",
+    ...(rpcBindings.length > 0 ? ["import { rpcClient } from \"@knotplane/rpc\";"] : []),
     "",
-    serviceBindings.length > 0 ? "const resourceEnv = bindings({" : "export const env = bindings({"
+    serviceBindings.length > 0 || rpcBindings.length > 0 ? "const resourceEnv = bindings({" : "export const env = bindings({"
   ];
   for (const [alias, resourceName] of resourceBindings.sort(([left], [right]) => left.localeCompare(right))) {
     const resource = resourceName ? resources[resourceName] : undefined;
@@ -583,20 +639,25 @@ async function commandGenerate(args: ParsedArgs): Promise<void> {
     lines.push(`  ${JSON.stringify(alias)}: ${JSON.stringify(resource.type)},`);
   }
   lines.push("} as const);");
-  if (serviceBindings.length > 0) {
+  if (serviceBindings.length > 0 || rpcBindings.length > 0) {
     lines.push("");
     lines.push("export const env = Object.freeze({");
     lines.push("  ...resourceEnv,");
     for (const [alias] of serviceBindings.sort(([left], [right]) => left.localeCompare(right))) {
       lines.push(`  ${JSON.stringify(alias)}: serviceOrigin(process.env[${JSON.stringify(alias)}], ${JSON.stringify(alias)}),`);
     }
-    lines.push("} as const);");
-    lines.push("");
-    lines.push("export const services = Object.freeze({");
-    for (const [alias] of serviceBindings.sort(([left], [right]) => left.localeCompare(right))) {
-      lines.push(`  ${JSON.stringify(alias)}: service(env[${JSON.stringify(alias)}]),`);
+    for (const { alias, binding, methods } of rpcBindings.sort((left, right) => left.alias.localeCompare(right.alias))) {
+      lines.push(`  ${JSON.stringify(alias)}: rpcClient(${JSON.stringify(alias)}, { service: ${JSON.stringify(binding.service)}, version: ${JSON.stringify(binding.version)}, methods: ${JSON.stringify(methods)} } as const),`);
     }
     lines.push("} as const);");
+    if (serviceBindings.length > 0) {
+      lines.push("");
+      lines.push("export const services = Object.freeze({");
+      for (const [alias] of serviceBindings.sort(([left], [right]) => left.localeCompare(right))) {
+        lines.push(`  ${JSON.stringify(alias)}: service(env[${JSON.stringify(alias)}]),`);
+      }
+      lines.push("} as const);");
+    }
   }
   if (privateWebServices.length > 0) {
     lines.push("");
@@ -621,6 +682,20 @@ function getConfigServiceName(config: ProjectDefinition, definition: ProjectDefi
   return match;
 }
 
+function rpcBindingsForService(config: ProjectDefinition, definition: ProjectDefinition["services"][string]): Array<{ alias: string; binding: NonNullable<ProjectDefinition["services"][string]["rpcBindings"]>[string]; methods: Record<string, unknown> }> {
+  return Object.entries(definition.rpcBindings ?? {}).map(([alias, binding]) => {
+    const target = config.services[binding.service];
+    const methods = target?.rpc?.versions[binding.version];
+    if (!methods) throw new Error(`RPC binding ${alias} has no declared target contract`);
+    const selected = Object.fromEntries(binding.methods.map((method) => {
+      const contract = methods[method];
+      if (!contract) throw new Error(`RPC binding ${alias} has no declared method ${method}`);
+      return [method, contract];
+    }));
+    return { alias, binding, methods: selected };
+  });
+}
+
 async function ensureProject(client: ControlClient, state: ProjectState, name: string): Promise<{ id: string; name: string }> {
   return state.projects.find((item) => item.name === name) ?? client.createProject(name);
 }
@@ -633,7 +708,7 @@ function serviceDeployment(definition: ProjectDefinition["services"][string], re
   const bindings = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, resourceName]) => [alias, resourceIds.get(resourceName) ?? fail(`Unknown resource ${resourceName}`)]));
   const links = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service]));
   const variables = definition.variables === undefined ? undefined : Object.fromEntries(Object.entries(definition.variables).map(([name, value]) => [name, resolveEnvironmentReference(value)]));
-  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), ...(definition.preDeploy === undefined ? {} : { preDeploy: definition.preDeploy }), bindings, links, limits: definition.limits };
+  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), ...(definition.preDeploy === undefined ? {} : { preDeploy: definition.preDeploy }), bindings, links, ...(definition.rpc === undefined ? {} : { rpc: definition.rpc }), ...(definition.rpcBindings === undefined ? {} : { rpcBindings: definition.rpcBindings }), limits: definition.limits };
 }
 
 function configChange(config: ProjectDefinition, environmentId: string): ChangeRequest {
@@ -650,6 +725,8 @@ function configChange(config: ProjectDefinition, environmentId: string): ChangeR
     ...(service.preDeploy === undefined ? {} : { preDeploy: service.preDeploy }),
     bindings: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, logicalName]) => [alias, resourceNames.get(logicalName) ?? fail(`Unknown resource ${logicalName}`)])),
     links: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service])),
+    ...(service.rpc === undefined ? {} : { rpc: service.rpc }),
+    ...(service.rpcBindings === undefined ? {} : { rpcBindings: service.rpcBindings }),
     limits: service.limits
   }));
   return { environmentId, resources, services };
@@ -666,6 +743,7 @@ function orderedServiceEntries(config: ProjectDefinition): Array<[string, Projec
     if (!service) throw new Error(`Unknown linked service ${name}`);
     visited.add(name);
     for (const item of Object.values(service.bindings ?? {})) if (typeof item === "object" && item !== null && "service" in item) visit(item.service);
+    for (const binding of Object.values(service.rpcBindings ?? {})) visit(binding.service);
     output.push([name, service]);
   };
   for (const [name] of entries) visit(name);
@@ -685,11 +763,18 @@ export function hasServiceBindingCycle(config: ProjectDefinition): boolean {
     for (const binding of Object.values(service.bindings ?? {})) {
       if (typeof binding === "object" && binding !== null && "service" in binding && visit(binding.service)) return true;
     }
+    for (const binding of Object.values(service.rpcBindings ?? {})) if (visit(binding.service)) return true;
     visiting.delete(name);
     visited.add(name);
     return false;
   };
   return Object.keys(config.services).some(visit);
+}
+
+/** RPC provider contracts and grants are stored atomically: a caller must
+ * never be deployed between a provider revision and its matching grant. */
+function hasRPCDeploymentConfiguration(config: ProjectDefinition): boolean {
+  return Object.values(config.services).some((service) => service.rpc !== undefined || service.rpcBindings !== undefined);
 }
 
 function isProtected(environment: Environment): boolean { return environment.protected === true || /^(production|prod)$/i.test(environment.name); }
@@ -822,7 +907,36 @@ async function loadProject(args: ParsedArgs): Promise<ProjectDefinition> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`Knotplane CLI\n\nCommands\n  init [--file knotplane.config.json]\n  login [--url URL] [--password-stdin]\n  logout [--url URL]\n  state [--url URL]\n  plan [config.json|config.ts --trust-ts] [--url URL]\n  deploy [config.json|config.ts --trust-ts] [--url URL]\n  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]\n  sync --from environment --to environment [--project name-or-id] [--url URL]\n  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]\n  close <preview-environment-id> [--url URL]\n  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]\n  git list | unlink <connection-id> [--url URL]\n  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]\n  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]\n  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]\n  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]\n  platform <domain> <action> --environment <name-or-id> [--group ID] [--data JSON|--file input.json|--stdin]\n  group | grant | queue | cron | mail | template | database | document | bucket | site | snapshot | worker | session | function | workflow | actor | scale <action> --environment <name-or-id>\n  recovery <policies|pitr|alerts> <action> --environment <name-or-id>\n  mcp --environment <name-or-id> [--group ID] [--allow-propose] [--url URL]\n  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]\n`);
+  process.stdout.write([
+    "Knotplane CLI", "", "Commands",
+    "  init [--file knotplane.config.json]",
+    "  login [--url URL] [--password-stdin]",
+    "  logout [--url URL]",
+    "  state [--url URL]",
+    "  plan [config.json|config.ts --trust-ts] [--url URL]",
+    "  deploy [config.json|config.ts --trust-ts] [--url URL]",
+    "  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]",
+    "  sync --from environment --to environment [--project name-or-id] [--url URL]",
+    "  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]",
+    "  close <preview-environment-id> [--url URL]",
+    "  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]",
+    "  git list | unlink <connection-id> [--url URL]",
+    "  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]",
+    "  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]",
+    "  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]",
+    "  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
+    "  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
+    "  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]",
+    "  platform <domain> <action> --environment <name-or-id> [--group ID] [--data JSON|--file input.json|--stdin]",
+    "  rpc <plan|usage> <service-name> --environment <name-or-id> [--project name-or-id] [--data JSON]",
+    "  group | grant | queue | cron | mail | template | database | document | bucket | site | snapshot | worker | session | function | workflow | actor | scale | tool | app-tool <action> --environment <name-or-id>",
+    "  sandbox --environment <name-or-id> --data '{\"sessionId\":\"SESSION_ID\",\"command\":[\"npm\",\"run\",\"build\"],\"artifacts\":[\"dist/index.html\"]}'",
+    "  session preview --environment <name-or-id> --data '{\"sessionId\":\"SESSION_ID\",\"paths\":[\"dist/index.html\"]}'",
+    "  recovery <policies|pitr|alerts> <action> --environment <name-or-id>",
+    "  mcp --environment <name-or-id> [--group ID] [--allow-propose] [--url URL]",
+    "  generate [config.json|config.ts --trust-ts] [--service name] [--out knotplane.generated.ts]",
+    "",
+  ].join("\n"));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

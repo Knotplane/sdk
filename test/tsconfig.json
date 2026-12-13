@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": { "noEmit": true, "composite": false },
-  "include": ["type-check.ts"]
+  "include": ["type-check.ts", "rpc-types.ts", "../examples/cube-rpc/src/**/*.ts"]
 }
