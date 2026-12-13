@@ -354,16 +354,41 @@ async function commandChanges(args: ParsedArgs): Promise<void> {
 }
 
 async function commandSync(args: ParsedArgs): Promise<void> {
+  const allowedFlags = new Set(["from", "to", "services", "resources", "project", "url"]);
+  for (const flag of args.flags.keys()) if (!allowedFlags.has(flag)) throw new Error(`Unknown sync option: --${flag}`);
+  if (args.positionals.length) throw new Error("Usage: knotplane sync --from <environment> --to <environment> [--services api,web] [--resources db]");
   const sourceSelector = getFlag(args, "from");
   const targetSelector = getFlag(args, "to");
-  if (!sourceSelector || !targetSelector) throw new Error("Usage: knotplane sync --from <environment> --to <environment>");
+  if (!sourceSelector || !targetSelector) throw new Error("Usage: knotplane sync --from <environment> --to <environment> [--services api,web] [--resources db]");
   const client = await clientFor(args);
   const state = await client.state();
   const projectSelector = getFlag(args, "project");
   const source = selectEnvironment(state, sourceSelector, projectSelector);
   const target = selectEnvironment(state, targetSelector, projectSelector);
   if (source.projectId !== target.projectId) throw new Error("Source and target environments must belong to the same project");
+  const serviceFlag = getFlag(args, "services");
+  const resourceFlag = getFlag(args, "resources");
+  if (serviceFlag !== undefined || resourceFlag !== undefined) {
+    const services = syncNames(serviceFlag, "--services");
+    const resources = syncNames(resourceFlag, "--resources");
+    if (services.length + resources.length === 0) throw new Error("Select at least one service or resource");
+    const sourceServices = new Set(state.services.filter((service) => service.environmentId === source.id).map((service) => service.name));
+    const sourceResources = new Set(state.resources.filter((resource) => resource.environmentId === source.id).map((resource) => resource.name));
+    for (const name of services) if (!sourceServices.has(name)) throw new Error(`Source environment does not contain service: ${name}`);
+    for (const name of resources) if (!sourceResources.has(name)) throw new Error(`Source environment does not contain resource: ${name}`);
+    process.stdout.write(JSON.stringify(await client.planSelectedEnvironmentSync({ environmentId: target.id, sourceEnvironmentId: source.id, selection: { services, resources } }), null, 2) + "\n");
+    return;
+  }
   process.stdout.write(JSON.stringify(await client.planChange({ environmentId: target.id, sourceEnvironmentId: source.id }), null, 2) + "\n");
+}
+
+function syncNames(value: string | undefined, flag: "--services" | "--resources"): string[] {
+  if (value === undefined) return [];
+  const names = value.split(",");
+  if (names.length === 0 || names.some((name) => name.length === 0 || name !== name.trim()))
+    throw new Error(`${flag} must be a comma-separated list of names without empty entries`);
+  if (new Set(names).size !== names.length) throw new Error(`${flag} cannot contain duplicates`);
+  return names;
 }
 
 async function commandPreview(args: ParsedArgs): Promise<void> {
@@ -1029,7 +1054,7 @@ function printHelp(): void {
     "  plan [config.json|config.ts --trust-ts] [--url URL]",
     "  deploy [config.json|config.ts --trust-ts] [--url URL]",
     "  changes [list|show|approve|reject|apply|retry|discard] [change-id] [--url URL]",
-    "  sync --from environment --to environment [--project name-or-id] [--url URL]",
+    "  sync --from environment --to environment [--services api,web] [--resources db] [--project name-or-id] [--url URL]",
     "  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]",
     "  close <preview-environment-id> [--url URL]",
     "  git repos [--url URL]",

@@ -40,7 +40,61 @@ test("tracked CLI bin wrapper dispatches help", () => {
   assert.match(output, /Knotplane CLI/);
   assert.match(output, /changes/);
   assert.match(output, /git link/);
-  assert.match(output, /sync --from environment --to environment \[--project name-or-id\]/);
+  assert.match(output, /sync --from environment --to environment \[--services api,web\] \[--resources db\]/);
+});
+
+test("selected sync uses the dedicated endpoint and rejects blank, duplicate, or unknown names before planning", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  let output = "";
+  const state = {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [
+      { id: "staging", projectId: "project", name: "staging" },
+      { id: "production", projectId: "project", name: "production", protected: true },
+    ],
+    resources: [{ id: "db", environmentId: "staging", name: "db", type: "postgresql", state: "ready", lastError: null }],
+    services: [{ id: "api", environmentId: "staging", name: "api", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }],
+  };
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, method: options.method, body: options.body });
+    if (path.endsWith("/state")) return Response.json(state);
+    if (path.endsWith("/changes/sync")) return Response.json({ id: "change", environmentId: "production", sourceEnvironmentId: "staging", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    if (path.endsWith("/changes")) return Response.json({ id: "full-change", environmentId: "production", sourceEnvironmentId: "staging", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  process.stdout.write = (value) => { output += String(value); return true; };
+  try {
+    await main(["sync", "--from", "staging", "--to", "production", "--services", "api", "--resources", "db", "--project", "sample", "--url", "http://control.test/api/v1"]);
+    const selected = calls.find((call) => call.path.endsWith("/changes/sync"));
+    assert.deepEqual(JSON.parse(selected.body), { environmentId: "production", sourceEnvironmentId: "staging", selection: { services: ["api"], resources: ["db"] } });
+    assert.match(output, /\"change\"/);
+
+    for (const args of [
+      ["--services", ""],
+      ["--services", "api,api"],
+      ["--services", "missing"],
+      ["--resources", "missing"],
+      ["--service", "api"],
+      ["--resource", "db"],
+    ]) {
+      const before = calls.length;
+      await assert.rejects(() => main(["sync", "--from", "staging", "--to", "production", ...args, "--project", "sample", "--url", "http://control.test/api/v1"]));
+      assert.equal(calls.slice(before).some((call) => call.path.endsWith("/changes") || call.path.endsWith("/changes/sync")), false, "invalid selected sync must not become a full sync");
+    }
+    const beforePositional = calls.length;
+    await assert.rejects(() => main(["sync", "typo", "--from", "staging", "--to", "production", "--project", "sample", "--url", "http://control.test/api/v1"]), /Usage/);
+    assert.equal(calls.length, beforePositional, "unexpected sync positionals must not reach Control");
+    const beforeFull = calls.length;
+    await main(["sync", "--from", "staging", "--to", "production", "--project", "sample", "--url", "http://control.test/api/v1"]);
+    assert.equal(calls.slice(beforeFull).some((call) => call.path.endsWith("/changes")), true, "the original full sync remains explicit when selectors are omitted");
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("GitHub App CLI lists permitted repos, links a service without secrets, and imports a web service", async () => {

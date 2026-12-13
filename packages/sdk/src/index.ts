@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
 import { createClient, type RedisClientType } from "redis";
-import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, GitSource, Operation, ProjectState, RPCBinding, RPCContract, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
+import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, EnvironmentSyncSelection, GitConnection, GitSource, Operation, ProjectState, RPCBinding, RPCContract, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
 
-export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, GitConnection, RPCBinding, RPCContract } from "@knotplane/core";
+export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, EnvironmentSyncSelection, GitConnection, RPCBinding, RPCContract } from "@knotplane/core";
 
 /** Metadata only. Backup contents and encryption material never leave the Control Plane. */
 export type BackupJob = {
@@ -239,6 +239,18 @@ export class ControlClient {
   async serviceRPCUsage(serviceId: string): Promise<{ items: RPCUsageItem[] }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rpc/usage`); }
   async rollback(serviceId: string): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/rollback`, { method: "POST", body: {}, idempotencyKey: randomUUID() }); }
   async planChange(change: ChangeRequest): Promise<Change> { return this.json("/changes", { method: "POST", body: change, idempotencyKey: randomUUID() }); }
+  /** Plans an explicit subset of one Environment. This never falls back to a full sync. */
+  async planSelectedEnvironmentSync(input: { environmentId: string; sourceEnvironmentId: string; selection: EnvironmentSyncSelection }): Promise<Change> {
+    return this.json("/changes/sync", {
+      method: "POST",
+      body: {
+        environmentId: input.environmentId,
+        sourceEnvironmentId: input.sourceEnvironmentId,
+        selection: { services: [...input.selection.services], resources: [...input.selection.resources] },
+      },
+      idempotencyKey: randomUUID(),
+    });
+  }
   async change(id: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}`); }
   async actOnChange(id: string, action: "approve" | "reject" | "apply" | "retry" | "discard", specHash: string): Promise<Change> { return this.json(`/changes/${encodeURIComponent(id)}/${action}`, { method: "POST", body: { specHash }, idempotencyKey: randomUUID() }); }
   async createPreview(sourceEnvironmentId: string, name: string, ttlHours?: number): Promise<{ environment: Environment; change: Change }> { return this.json("/previews", { method: "POST", body: { sourceEnvironmentId, name, ...(ttlHours === undefined ? {} : { ttlHours }) }, idempotencyKey: randomUUID() }); }

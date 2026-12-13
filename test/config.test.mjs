@@ -272,17 +272,19 @@ test("ControlClient sends staged deployment, preview, and Git requests to the P1
   const client = new ControlClient("http://control.test/api/v1");
   try {
     await client.planChange({ environmentId: "environment", resources: [{ name: "db", type: "postgresql" }] });
+    await client.planSelectedEnvironmentSync({ environmentId: "environment", sourceEnvironmentId: "staging", selection: { services: ["api"], resources: ["db"] } });
     await client.actOnChange("change", "approve", "hash");
     await client.createPreview("environment", "pr-1", 24);
     await client.createGitConnection({ serviceId: "service", repositoryId: 1, branch: "main", secret: "never-logged", autoDeploy: true, previews: true });
     await client.disconnectGitConnection("connection");
     await client.setGitWatchPaths("11111111-1111-4111-8111-111111111111", ["apps/web", "package-lock.json"]);
     assert.deepEqual(calls.map((call) => new URL(call.input).pathname), [
-      "/api/v1/changes", "/api/v1/changes/change/approve", "/api/v1/previews", "/api/v1/git/connections", "/api/v1/git/connections/connection/disconnect", "/api/v1/git/connections/11111111-1111-4111-8111-111111111111/watch-paths"
+      "/api/v1/changes", "/api/v1/changes/sync", "/api/v1/changes/change/approve", "/api/v1/previews", "/api/v1/git/connections", "/api/v1/git/connections/connection/disconnect", "/api/v1/git/connections/11111111-1111-4111-8111-111111111111/watch-paths"
     ]);
-    assert.equal(JSON.parse(calls[1].body).specHash, "hash");
-    assert.equal(JSON.parse(calls[2].body).ttlHours, 24);
-    assert.deepEqual(JSON.parse(calls[5].body), { watchPaths: ["apps/web", "package-lock.json"] });
+    assert.deepEqual(JSON.parse(calls[1].body), { environmentId: "environment", sourceEnvironmentId: "staging", selection: { services: ["api"], resources: ["db"] } });
+    assert.equal(JSON.parse(calls[2].body).specHash, "hash");
+    assert.equal(JSON.parse(calls[3].body).ttlHours, 24);
+    assert.deepEqual(JSON.parse(calls[6].body), { watchPaths: ["apps/web", "package-lock.json"] });
   } finally {
     globalThis.fetch = originalFetch;
   }

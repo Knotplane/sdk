@@ -134,6 +134,8 @@ npm run knotplane -- changes apply <change-id>
 
 ```bash
 npm run knotplane -- sync --from staging --to production
+# 明示した構成だけを同期します。空の指定は全同期に戻らず失敗します。
+npm run knotplane -- sync --from staging --to production --services api,worker --resources db
 npm run knotplane -- preview --from staging --name pr-42 --ttl-hours 24
 npm run knotplane -- close <preview-environment-id>
 ```
