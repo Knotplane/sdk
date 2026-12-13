@@ -28,6 +28,11 @@ export type BackupJob = {
 export type ControlState = ProjectState & { backups?: BackupJob[] };
 export type RPCUsageItem = { caller: string; target: string; version: string; method: string; outcome: "ok" | "denied" | "invalid_input" | "invalid_output" | "timeout" | "saturated" | "unavailable" | "error" | "partial"; count: number; durationMs: number };
 export type ServiceRPCPlan = { rpc?: RPCContract | null; rpcBindings?: Readonly<Record<string, RPCBinding>> | null };
+/** A repository explicitly allowed by the instance's installed GitHub App. */
+export type GitHubAppRepository = { installationId: number; repositoryId: number; repository: string; defaultBranch: string; private: boolean };
+export type GitHubAppConnectionInput = { serviceId: string; installationId: number; repositoryId: number; branch: string; autoDeploy: boolean; previews: boolean };
+export type GitHubAppImportInput = { environmentId: string; installationId: number; repositoryId: number; name: string; kind: "web" | "bot"; branch?: string; port?: number; domains?: readonly string[]; subdirectory?: string; autoDeploy: boolean; previews: boolean };
+export type GitHubAppImport = { change: Change; repository: string; branch: string; sha: string; serviceId?: string };
 
 export class KnotplaneApiError extends Error {
   readonly status: number;
@@ -35,8 +40,9 @@ export class KnotplaneApiError extends Error {
 }
 
 type SessionStore = { load(): Promise<string | null>; save(value: string | null): Promise<void> };
-type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string };
+type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string; browserOrigin?: boolean };
 const platformRoutePattern = /^[a-z][A-Za-z0-9_-]{0,62}$/;
+const githubRepositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 /** The public domains exposed by the P1D–P2 platform gateway. */
 export type PlatformDomain =
@@ -241,6 +247,18 @@ export class ControlClient {
   async backup(id: string): Promise<BackupJob> { return this.json(`/backups/${encodeURIComponent(id)}`); }
   async restoreBackup(id: string, environmentName: string): Promise<BackupJob> { return this.json(`/backups/${encodeURIComponent(id)}/restore`, { method: "POST", body: { environmentName }, idempotencyKey: randomUUID() }); }
   async createGitConnection(input: { serviceId: string; repositoryId: number; branch: string; secret: string; autoDeploy: boolean; previews: boolean }): Promise<GitConnection> { return this.json("/git/connections", { method: "POST", body: input, idempotencyKey: randomUUID() }); }
+  /** Lists metadata for repositories the already-configured GitHub App may deploy. */
+  async githubAppRepositories(): Promise<GitHubAppRepository[]> {
+    return githubAppRepositories(await this.json<unknown>("/github-app/repositories"));
+  }
+  /** Connects one service to a repository already permitted to the GitHub App. No key or webhook secret is accepted. */
+  async createGitHubAppConnection(input: GitHubAppConnectionInput): Promise<GitConnection> {
+    return this.json("/github-app/connections", { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
+  /** Creates a Git-backed service from an installed GitHub App repository and its pinned default or selected branch. */
+  async importGitHubAppRepository(input: GitHubAppImportInput): Promise<GitHubAppImport> {
+    return this.json("/github-app/import", { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
   async disconnectGitConnection(id: string): Promise<void> {
     const response = await this.request(`/git/connections/${encodeURIComponent(id)}/disconnect`, { method: "POST", body: {}, idempotencyKey: randomUUID() });
     if (!response.ok) await this.throwFor(response);
@@ -373,8 +391,30 @@ export class ControlClient {
     if (this.session) headers.set("cookie", this.session);
     if (options.body !== undefined) headers.set("content-type", "application/json");
     if (options.idempotencyKey) headers.set("idempotency-key", options.idempotencyKey);
+    // GitHub App configuration changes have the same browser-origin CSRF
+    // requirement as the dashboard. The origin comes from the declared
+    // Control URL, never a user-supplied repository or redirect URL.
+    if (options.browserOrigin) headers.set("origin", new URL(this.baseUrl).origin);
     return fetch(`${this.baseUrl}${path}`, { method: options.method ?? "GET", headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
   }
+}
+
+function githubAppRepositories(value: unknown): GitHubAppRepository[] {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray((value as { repositories?: unknown }).repositories))
+    throw new Error("Control Plane returned an invalid GitHub App repository list");
+  const seen = new Set<string>();
+  return (value as { repositories: unknown[] }).repositories.map((item): GitHubAppRepository => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Control Plane returned an invalid GitHub App repository");
+    const repository = item as Partial<GitHubAppRepository>;
+    const installationId = repository.installationId;
+    const repositoryId = repository.repositoryId;
+    if (typeof installationId !== "number" || !Number.isSafeInteger(installationId) || installationId < 1 || typeof repositoryId !== "number" || !Number.isSafeInteger(repositoryId) || repositoryId < 1 || typeof repository.repository !== "string" || !githubRepositoryPattern.test(repository.repository) || typeof repository.defaultBranch !== "string" || !repository.defaultBranch || repository.defaultBranch.length > 128 || typeof repository.private !== "boolean")
+      throw new Error("Control Plane returned an invalid GitHub App repository");
+    const identity = `${installationId}:${repositoryId}`;
+    if (seen.has(identity)) throw new Error("Control Plane returned duplicate GitHub App repositories");
+    seen.add(identity);
+    return { installationId, repositoryId, repository: repository.repository, defaultBranch: repository.defaultBranch, private: repository.private };
+  });
 }
 
 export function isPlatformApprovalRequired(value: unknown): value is PlatformApprovalRequired {

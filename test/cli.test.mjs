@@ -43,6 +43,111 @@ test("tracked CLI bin wrapper dispatches help", () => {
   assert.match(output, /sync --from environment --to environment \[--project name-or-id\]/);
 });
 
+test("GitHub App CLI lists permitted repos, links a service without secrets, and imports a web service", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  let output = "";
+  const state = {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [{ id: "environment", projectId: "project", name: "production", protected: true }],
+    resources: [],
+    services: [{ id: "service", environmentId: "environment", name: "api", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }],
+  };
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    const headers = new Headers(options.headers);
+    calls.push({ path: url.pathname, method: options.method, body: options.body, headers });
+    if (url.pathname.endsWith("/state")) return Response.json(state);
+    if (url.pathname.endsWith("/github-app/repositories")) return Response.json({ repositories: [{ installationId: 9, repositoryId: 42, repository: "Knotplane/Private-App", defaultBranch: "main", private: true }, { installationId: 9, repositoryId: 43, repository: "Knotplane/Cool_App.v2", defaultBranch: "main", private: true }] });
+    if (url.pathname.endsWith("/github-app/connections")) return Response.json({ id: "connection", serviceId: "service", installationId: 9, repositoryId: 42, repository: "Knotplane/Private-App", branch: "main", autoDeploy: true, previews: true, webhookPath: "/api/v1/webhooks/github-app" });
+    if (url.pathname.endsWith("/github-app/import")) return Response.json({ change: { id: "change", environmentId: "environment", status: "awaiting_approval", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] }, repository: "Knotplane/Private-App", branch: "release", sha: "a".repeat(40) });
+    throw new Error(`Unexpected request: ${url.pathname}`);
+  };
+  process.stdout.write = (value) => { output += String(value); return true; };
+  try {
+    await main(["git", "repos", "--url", "https://control.example.test/api/v1"]);
+    assert.match(output, /Knotplane\/Private-App/);
+    output = "";
+    await main(["git", "link", "api", "--project", "sample", "--environment", "production", "--repo", "knotplane/private-app", "--auto-deploy", "--previews", "--url", "https://control.example.test/api/v1"]);
+    const link = calls.find((call) => call.path.endsWith("/github-app/connections"));
+    assert.equal(link.headers.get("origin"), "https://control.example.test");
+    assert.deepEqual(JSON.parse(link.body), { serviceId: "service", installationId: 9, repositoryId: 42, branch: "main", autoDeploy: true, previews: true });
+    assert.doesNotMatch(String(link.body), /secret/i);
+    await main(["git", "import", "knotplane/private-app", "--project", "sample", "--environment", "production", "--name", "api-next", "--branch", "release", "--domain", "api.example.com", "--no-auto-deploy", "--no-previews", "--url", "https://control.example.test/api/v1"]);
+    const imported = calls.find((call) => call.path.endsWith("/github-app/import"));
+    assert.equal(imported.headers.get("origin"), "https://control.example.test");
+    assert.deepEqual(JSON.parse(imported.body), { environmentId: "environment", installationId: 9, repositoryId: 42, name: "api-next", kind: "web", branch: "release", port: 3000, domains: ["api.example.com"], autoDeploy: false, previews: false });
+    assert.match(output, /awaiting_approval/);
+    await main(["git", "import", "knotplane/private-app", "--project", "sample", "--environment", "production", "--url", "https://control.example.test/api/v1"]);
+    const defaultImported = calls.filter((call) => call.path.endsWith("/github-app/import")).at(-1);
+    assert.deepEqual(JSON.parse(defaultImported.body), { environmentId: "environment", installationId: 9, repositoryId: 42, name: "private-app", kind: "web", branch: "main", port: 3000, autoDeploy: true, previews: true });
+    await main(["git", "import", "knotplane/cool_app.v2", "--project", "sample", "--environment", "production", "--url", "https://control.example.test/api/v1"]);
+    const normalizedImported = calls.filter((call) => call.path.endsWith("/github-app/import")).at(-1);
+    assert.equal(JSON.parse(normalizedImported.body).name, "cool-app-v2");
+    const importsBeforeRejectedInput = calls.filter((call) => call.path.endsWith("/github-app/import")).length;
+    await assert.rejects(() => main(["git", "import", "knotplane/private-app", "--project", "sample", "--environment", "production", "--name", "Bad_Name", "--url", "https://control.example.test/api/v1"]), /Imported service name/);
+    await assert.rejects(() => main(["git", "import", "knotplane/private-app", "--project", "sample", "--environment", "production", "--branch", "release..unsafe", "--url", "https://control.example.test/api/v1"]), /branch is invalid/);
+    await assert.rejects(() => main(["git", "link", "api", "--project", "sample", "--environment", "production", "--repo", "knotplane/private-app", "--branch", "release//unsafe", "--url", "https://control.example.test/api/v1"]), /branch is invalid/);
+    assert.equal(calls.filter((call) => call.path.endsWith("/github-app/import")).length, importsBeforeRejectedInput, "invalid import inputs must not reach Control");
+    const callsBeforeManualBranch = calls.length;
+    await assert.rejects(() => main(["git", "link", "api", "--repository-id", "42", "--branch", "release..unsafe", "--secret-stdin", "--url", "https://control.example.test/api/v1"]), /branch is invalid/);
+    assert.equal(calls.length, callsBeforeManualBranch, "invalid manual branches must not read state or send a connection request");
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("manual Git webhook link keeps the secret on stdin and accepts a Core-valid branch", async () => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    received.push({ path: request.url, body: raw ? JSON.parse(raw) : undefined });
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/state") return response.end(JSON.stringify({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [{ id: "service", environmentId: "environment", name: "api", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }] }));
+    if (request.url === "/api/v1/git/connections") return response.end(JSON.stringify({ id: "connection", serviceId: "service", repositoryId: 42, repository: "owner/repo", branch: "release/v1", autoDeploy: true, previews: true, webhookPath: "/webhook" }));
+    response.statusCode = 404;
+    return response.end(JSON.stringify({ error: "not found" }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/v1`;
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-manual-git-"));
+  const sessionFile = join(directory, "session.json");
+  await writeFile(sessionFile, JSON.stringify({ url, cookie: "kp_session=test" }), "utf8");
+  const child = spawn(process.execPath, [cli, "git", "link", "api", "--environment", "development", "--repository-id", "42", "--branch", "release/v1", "--secret-stdin", "--auto-deploy", "--previews", "--url", url], { cwd: directory, env: { ...process.env, KNOTPLANE_SESSION_FILE: sessionFile }, stdio: ["pipe", "pipe", "pipe"] });
+  child.stdin.end("stdin-only webhook secret");
+  await once(child, "close");
+  await new Promise((resolve) => server.close(resolve));
+  assert.deepEqual(received.map((item) => item.path), ["/api/v1/state", "/api/v1/git/connections"]);
+  assert.deepEqual(received[1]?.body, { serviceId: "service", repositoryId: 42, branch: "release/v1", secret: "stdin-only webhook secret", autoDeploy: true, previews: true });
+});
+
+test("GitHub App CLI refuses uninstalled and ambiguous repository selections", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  process.stdout.write = () => true;
+  const state = { agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [{ id: "service", environmentId: "environment", name: "api", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }] };
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/state")) return Response.json(state);
+    if (path.endsWith("/github-app/repositories")) return Response.json({ repositories: [{ installationId: 1, repositoryId: 2, repository: "Owner/Repo", defaultBranch: "main", private: true }, { installationId: 3, repositoryId: 4, repository: "owner/repo", defaultBranch: "main", private: true }] });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    await assert.rejects(() => main(["git", "link", "api", "--environment", "development", "--repo", "missing/repo", "--url", "https://control.example.test/api/v1"]), /not installed/);
+    await assert.rejects(() => main(["git", "link", "api", "--environment", "development", "--repo", "owner/repo", "--url", "https://control.example.test/api/v1"]), /ambiguous/);
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("generate requires a service selector for multi-service configurations", async () => {
   const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-multi-"));
   const config = {

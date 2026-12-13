@@ -6,11 +6,16 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { validateProject } from "@knotplane/config";
 import type { ChangeRequest, Environment, ProjectDefinition, ProjectState } from "@knotplane/core";
-import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type ControlState, type PlatformDomain, type PlatformRequest, type ServiceDeployment, type ServiceRPCPlan } from "@knotplane/sdk";
+import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type ControlState, type GitHubAppRepository, type PlatformDomain, type PlatformRequest, type ServiceDeployment, type ServiceRPCPlan } from "@knotplane/sdk";
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
 type SessionFile = { url: string; cookie: string };
 const serviceNamePattern = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/;
+const importedServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const githubRepositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const gitBranchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const gitSubdirectoryPattern = /^(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]{1,160}$/;
+const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
@@ -383,6 +388,7 @@ async function commandGit(args: ParsedArgs): Promise<void> {
   const action = args.positionals[0];
   const client = await clientFor(args);
   if (action === "list") { process.stdout.write(JSON.stringify((await client.state()).gitConnections ?? [], null, 2) + "\n"); return; }
+  if (action === "repos") { process.stdout.write(JSON.stringify(await client.githubAppRepositories(), null, 2) + "\n"); return; }
   if (action === "unlink") {
     const id = args.positionals[1];
     if (!id) throw new Error("Usage: knotplane git unlink <connection-id>");
@@ -390,17 +396,96 @@ async function commandGit(args: ParsedArgs): Promise<void> {
     process.stdout.write("Git connection removed.\n");
     return;
   }
-  if (action !== "link") throw new Error("Usage: knotplane git link <service> --repository-id <id> --branch <branch> --secret-stdin [--auto-deploy] [--previews]");
+  if (action === "import") {
+    const selector = args.positionals[1];
+    if (!selector || args.positionals.length !== 2) throw new Error("Usage: knotplane git import <owner/repository> --environment <name-or-id> [--project name-or-id] [--name service-name] [--kind web|bot] [--port 3000] [--domain name[,name]] [--branch branch] [--subdirectory path] [--no-auto-deploy] [--no-previews]");
+    const environmentSelector = getFlag(args, "environment");
+    if (!environmentSelector) throw new Error("GitHub App import requires --environment");
+    const state = await client.state();
+    const environment = selectEnvironment(state, environmentSelector, getFlag(args, "project"));
+    const repository = selectGitHubAppRepository(await client.githubAppRepositories(), selector);
+    const kind = getFlag(args, "kind") ?? "web";
+    if (kind !== "web" && kind !== "bot") throw new Error("--kind must be web or bot");
+    const branch = getFlag(args, "branch") ?? repository.defaultBranch;
+    if (!validGitBranch(branch)) throw new Error("GitHub branch is invalid");
+    const explicitName = getFlag(args, "name");
+    const name = explicitName === undefined ? importedServiceName(repository.repository) : explicitName;
+    if (!importedServiceNamePattern.test(name)) throw new Error("Imported service name must use 1 to 63 lowercase letters, numbers, and hyphens");
+    const subdirectory = getFlag(args, "subdirectory");
+    if (subdirectory !== undefined && (!gitSubdirectoryPattern.test(subdirectory) || subdirectory.startsWith("/"))) throw new Error("Git subdirectory is invalid");
+    const domains = parseDomains(getFlag(args, "domain"));
+    if (kind === "bot" && (getFlag(args, "port") !== undefined || domains !== undefined)) throw new Error("Bot imports cannot define --port or --domain");
+    const port = kind === "web" ? parsePort(getFlag(args, "port") ?? "3000") : undefined;
+    const autoDeploy = importSwitch(args, "auto-deploy", "no-auto-deploy");
+    const previews = importSwitch(args, "previews", "no-previews");
+    const result = await client.importGitHubAppRepository({ environmentId: environment.id, installationId: repository.installationId, repositoryId: repository.repositoryId, name, kind, branch, ...(port === undefined ? {} : { port }), ...(domains === undefined ? {} : { domains }), ...(subdirectory === undefined ? {} : { subdirectory }), autoDeploy, previews });
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return;
+  }
+  if (action !== "link") throw new Error("Usage: knotplane git <repos|list|unlink|import|link>");
   const name = args.positionals[1];
+  if (!name || args.positionals.length !== 2) throw new Error("Usage: knotplane git link <service> --repo owner/repository [--branch branch] [--auto-deploy] [--previews]");
+  const appRepository = getFlag(args, "repo");
+  if (appRepository !== undefined) {
+    if (getFlag(args, "repository-id") !== undefined || hasFlag(args, "secret-stdin"))
+      throw new Error("GitHub App links use --repo and do not accept --repository-id or --secret-stdin");
+    const repository = selectGitHubAppRepository(await client.githubAppRepositories(), appRepository);
+    const branch = getFlag(args, "branch") ?? repository.defaultBranch;
+    if (!validGitBranch(branch)) throw new Error("GitHub branch is invalid");
+    const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+    const connection = await client.createGitHubAppConnection({ serviceId: service.id, installationId: repository.installationId, repositoryId: repository.repositoryId, branch, autoDeploy: hasFlag(args, "auto-deploy"), previews: hasFlag(args, "previews") });
+    process.stdout.write(JSON.stringify(connection, null, 2) + "\n");
+    return;
+  }
   const repositoryId = Number(getFlag(args, "repository-id"));
   const branch = getFlag(args, "branch");
   if (!name || !Number.isSafeInteger(repositoryId) || repositoryId < 1 || !branch) throw new Error("A service, positive --repository-id and --branch are required");
+  if (!validGitBranch(branch)) throw new Error("GitHub branch is invalid");
   if (!hasFlag(args, "secret-stdin")) throw new Error("Pass the webhook secret with --secret-stdin so it is not stored in shell history");
+  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
   const secret = await readPasswordFromStdin();
   if (!secret) throw new Error("GitHub webhook secret is required");
-  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
   const connection = await client.createGitConnection({ serviceId: service.id, repositoryId, branch, secret, autoDeploy: hasFlag(args, "auto-deploy"), previews: hasFlag(args, "previews") });
   process.stdout.write(JSON.stringify(connection, null, 2) + "\n");
+}
+
+function selectGitHubAppRepository(repositories: readonly GitHubAppRepository[], selector: string): GitHubAppRepository {
+  if (!githubRepositoryPattern.test(selector)) throw new Error("--repo must be an owner/repository name");
+  const matches = repositories.filter((item) => item.repository.localeCompare(selector, undefined, { sensitivity: "accent" }) === 0);
+  if (matches.length === 0) throw new Error(`GitHub App is not installed for repository: ${selector}`);
+  if (matches.length > 1) throw new Error(`GitHub App repository ${selector} is ambiguous. Adjust the App installation first.`);
+  return matches[0] as GitHubAppRepository;
+}
+
+function importSwitch(args: ParsedArgs, enabled: string, disabled: string): boolean {
+  if (hasFlag(args, enabled) && hasFlag(args, disabled)) throw new Error(`--${enabled} and --${disabled} cannot be used together`);
+  return !hasFlag(args, disabled);
+}
+
+function validGitBranch(value: string): boolean {
+  return gitBranchPattern.test(value) && !value.includes("..") && !value.includes("//");
+}
+
+function importedServiceName(repository: string): string {
+  const source = repository.split("/")[1] ?? "";
+  const normalized = source.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63).replace(/-+$/g, "");
+  if (!importedServiceNamePattern.test(normalized)) throw new Error("Repository name cannot become a valid service name. Pass --name with lowercase letters, numbers, and hyphens.");
+  return normalized;
+}
+
+function parsePort(value: string): number {
+  if (!/^[0-9]+$/.test(value)) throw new Error("--port must be an integer from 1 through 65535");
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new Error("--port must be an integer from 1 through 65535");
+  return port;
+}
+
+function parseDomains(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const domains = value.split(",").map((item) => item.trim().toLowerCase());
+  if (!domains.length || domains.length > 20 || domains.some((domain) => !domainPattern.test(domain)) || new Set(domains).size !== domains.length)
+    throw new Error("--domain must contain one to twenty unique DNS names separated by commas");
+  return domains;
 }
 
 /** Plans only a service's RPC contract/bindings; ordinary Change approval and
@@ -919,6 +1004,9 @@ function printHelp(): void {
     "  sync --from environment --to environment [--project name-or-id] [--url URL]",
     "  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]",
     "  close <preview-environment-id> [--url URL]",
+    "  git repos [--url URL]",
+    "  git import <owner/repository> --environment name-or-id [--project name-or-id] [--name service-name] [--kind web|bot] [--port 3000] [--domain name[,name]] [--branch branch] [--subdirectory path] [--no-auto-deploy] [--no-previews]",
+    "  git link <service> --repo owner/repository [--branch branch] [--auto-deploy] [--previews]",
     "  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]",
     "  git list | unlink <connection-id> [--url URL]",
     "  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]",

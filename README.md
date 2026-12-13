@@ -140,6 +140,26 @@ npm run knotplane -- close <preview-environment-id>
 
 GitHubを結び付けると、指定ブランチへのpushを同じ確認手順で本番へ反映できます。Webhookのsecretは標準入力で渡します。`--auto-deploy` を付けると署名済みpushを承認済みChangeとして反映し、`--previews` は同一リポジトリのPRごとにPreview環境を作ります。
 
+Controlの初回設定でGitHub Appを接続した場合、secretをCLIへ渡す必要はありません。許可済みリポジトリを確認して、サービスに結び付けます。`--branch` を省略するとGitHubの既定ブランチを使います。GitHub Appが未設定、リポジトリが未許可、または同名リポジトリが複数のインストールにある場合は、接続前に安全に失敗します。
+
+```bash
+npm run knotplane -- git repos
+npm run knotplane -- git link api --project sample --environment production \
+  --repo owner/private-repository --auto-deploy --previews
+```
+
+新しいサービスはリポジトリから直接作れます。Webサービスはport 3000、pushによる自動デプロイ、PR Previewが既定です。`--no-auto-deploy` と `--no-previews` で初期設定を無効にできます。Botはportと公開domainを持ちません。
+
+```bash
+npm run knotplane -- git import owner/private-repository \
+  --project sample --environment production --name api --port 3000 \
+  --domain api.example.com --subdirectory apps/api
+```
+
+このコマンドはControlの公開OriginをCSRF検証用に送ります。GitHub Appの秘密鍵、installation token、Webhook secretはCLIの入力・出力・設定ファイルに含みません。
+
+手動Webhookは既存のコマンドで引き続き設定できます。
+
 ```bash
 printf '%s' "$KNOTPLANE_GITHUB_WEBHOOK_SECRET" | \
   npm run knotplane -- git link api --project sample --environment production \

@@ -286,6 +286,39 @@ test("ControlClient sends staged deployment, preview, and Git requests to the P1
   }
 });
 
+test("ControlClient lists GitHub App repositories and sends the Control origin for App writes", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    calls.push({ input: String(input), method: options.method, body: options.body, headers: new Headers(options.headers) });
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/github-app/repositories")) return Response.json({ repositories: [{ installationId: 9, repositoryId: 42, repository: "Knotplane/Core", defaultBranch: "main", private: true }] });
+    if (path.endsWith("/github-app/connections")) return Response.json({ id: "connection", serviceId: "service", repositoryId: 42, repository: "Knotplane/Core", branch: "main", installationId: 9, autoDeploy: true, previews: true, webhookPath: "/api/v1/webhooks/github-app" });
+    if (path.endsWith("/github-app/import")) return Response.json({ change: { id: "change", environmentId: "environment", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: 1, items: [] }, repository: "Knotplane/Core", branch: "main", sha: "a".repeat(40), serviceId: "service" });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  try {
+    const client = new ControlClient("https://control.example.test/api/v1");
+    assert.deepEqual(await client.githubAppRepositories(), [{ installationId: 9, repositoryId: 42, repository: "Knotplane/Core", defaultBranch: "main", private: true }]);
+    await client.createGitHubAppConnection({ serviceId: "service", installationId: 9, repositoryId: 42, branch: "main", autoDeploy: true, previews: true });
+    await client.importGitHubAppRepository({ environmentId: "environment", installationId: 9, repositoryId: 42, name: "api", kind: "web", port: 3000, autoDeploy: true, previews: true });
+    assert.deepEqual(calls.map((call) => new URL(call.input).pathname), ["/api/v1/github-app/repositories", "/api/v1/github-app/connections", "/api/v1/github-app/import"]);
+    assert.equal(calls[0].headers.get("origin"), null);
+    assert.equal(calls[1].headers.get("origin"), "https://control.example.test");
+    assert.equal(calls[2].headers.get("origin"), "https://control.example.test");
+    assert.equal("secret" in JSON.parse(calls[1].body), false);
+    assert.equal("secret" in JSON.parse(calls[2].body), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("ControlClient rejects malformed GitHub App repository lists before exposing them", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ repositories: [{ installationId: 1, repositoryId: 2, repository: "not-a-repository", defaultBranch: "main", private: true }] });
+  try {
+    await assert.rejects(() => new ControlClient("https://control.example.test/api/v1").githubAppRepositories(), /invalid GitHub App repository/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("ControlClient plans RPC declarations and reads redacted receiver usage", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
