@@ -168,6 +168,17 @@ printf '%s' "$KNOTPLANE_GITHUB_WEBHOOK_SECRET" | \
 
 `git link` の出力にある `webhookPath` をGitHubのWebhook URLに加えます。KnotplaneはRepository ID、対象branch、署名、delivery IDを検証します。forkのPRと署名なしのイベントは反映しません。
 
+モノレポでは、接続ごとにpushのデプロイ対象を限定できます。指定したファイルそのもの、または指定したディレクトリ配下の変更だけが本番デプロイを開始します。PR Previewの作成・更新・終了には影響しません。`--all`は限定を解除して、すべてのpushを対象へ戻します。
+
+```bash
+npm run knotplane -- git list
+npm run knotplane -- git watch 11111111-1111-4111-8111-111111111111 \
+  --paths apps/web,packages/common,package-lock.json
+npm run knotplane -- git watch 11111111-1111-4111-8111-111111111111 --all
+```
+
+パスはリポジトリ相対で、glob、絶対パス、`..`、空のセグメントを使えません。
+
 ## PostgreSQL backup と復元
 
 `backup` は指定したPostgreSQL Resourceの暗号化された論理スナップショットをControl Planeへ作成し、完了まで待ちます。バックアップ内容、DB資格情報、暗号鍵はCLIの出力やセッションファイルに入りません。

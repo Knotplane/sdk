@@ -263,6 +263,10 @@ export class ControlClient {
     const response = await this.request(`/git/connections/${encodeURIComponent(id)}/disconnect`, { method: "POST", body: {}, idempotencyKey: randomUUID() });
     if (!response.ok) await this.throwFor(response);
   }
+  /** Limits push-triggered deployments to explicit repository paths. An empty list watches every push. */
+  async setGitWatchPaths(id: string, watchPaths: readonly string[]): Promise<GitConnection> {
+    return this.json(`/git/connections/${encodeURIComponent(id)}/watch-paths`, { method: "POST", body: { watchPaths: [...watchPaths] }, idempotencyKey: randomUUID() });
+  }
   async operation(id: string): Promise<Operation> { return this.json<Operation>(`/operations/${encodeURIComponent(id)}`); }
   async logs(serviceId: string, tail = 100): Promise<string> { const result = await this.json<{ logs: string }>(`/services/${encodeURIComponent(serviceId)}/logs?tail=${Math.max(1, Math.min(1000, tail))}`); return result.logs; }
   async waitForOperation(id: string, timeoutMs = 10 * 60_000): Promise<Operation> {

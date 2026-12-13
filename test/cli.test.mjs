@@ -128,6 +128,63 @@ test("manual Git webhook link keeps the secret on stdin and accepts a Core-valid
   assert.deepEqual(received[1]?.body, { serviceId: "service", repositoryId: 42, branch: "release/v1", secret: "stdin-only webhook secret", autoDeploy: true, previews: true });
 });
 
+test("Git watch CLI sends only valid exact paths and clears them with --all", async () => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    received.push({ path: request.url, body: raw ? JSON.parse(raw) : undefined, idempotencyKey: request.headers["idempotency-key"] });
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/git/connections/11111111-1111-4111-8111-111111111111/watch-paths") return response.end(JSON.stringify({ id: "11111111-1111-4111-8111-111111111111", serviceId: "service", repositoryId: 42, repository: "owner/repo", branch: "main", autoDeploy: true, previews: true, webhookPath: "/webhook", watchPaths: raw ? JSON.parse(raw).watchPaths : undefined }));
+    response.statusCode = 404;
+    return response.end(JSON.stringify({ error: "not found" }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api/v1`;
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-git-watch-"));
+  const sessionFile = join(directory, "session.json");
+  await writeFile(sessionFile, JSON.stringify({ url, cookie: "kp_session=test" }), "utf8");
+  const runWatch = async (...args) => {
+    const child = spawn(process.execPath, [cli, "git", "watch", "11111111-1111-4111-8111-111111111111", ...args, "--url", url], { cwd: directory, env: { ...process.env, KNOTPLANE_SESSION_FILE: sessionFile }, stdio: ["ignore", "pipe", "pipe"] });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0);
+  };
+  try {
+    await runWatch("--paths", "apps/web,packages/common,package-lock.json");
+    await runWatch("--all");
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+  assert.deepEqual(received.map((item) => item.path), ["/api/v1/git/connections/11111111-1111-4111-8111-111111111111/watch-paths", "/api/v1/git/connections/11111111-1111-4111-8111-111111111111/watch-paths"]);
+  assert.deepEqual(received.map((item) => item.body), [{ watchPaths: ["apps/web", "packages/common", "package-lock.json"] }, { watchPaths: [] }]);
+  assert.equal(received.every((item) => typeof item.idempotencyKey === "string" && item.idempotencyKey.length > 0), true);
+});
+
+test("Git watch CLI rejects malformed IDs and watch paths before calling Control", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error("Control must not be called for invalid git watch input"); };
+  const id = "11111111-1111-4111-8111-111111111111";
+  const invalid = [
+    ["git", "watch", "not-an-id", "--all"],
+    ["git", "watch", id],
+    ["git", "watch", id, "--all", "--paths", "apps/web"],
+    ["git", "watch", id, "--paths", " apps/web"],
+    ["git", "watch", id, "--paths", "apps//web"],
+    ["git", "watch", id, "--paths", "/apps/web"],
+    ["git", "watch", id, "--paths", "apps/web/"],
+    ["git", "watch", id, "--paths", "apps/../web"],
+    ["git", "watch", id, "--paths", "apps\\web"],
+    ["git", "watch", id, "--paths", "apps/web,apps/web"],
+    ["git", "watch", id, "--paths", "apps/*"],
+    ["git", "watch", id, "--paths", "a".repeat(257)],
+    ["git", "watch", id, "--paths", Array.from({ length: 33 }, (_, index) => `path-${index}`).join(",")],
+  ];
+  try {
+    for (const args of invalid) await assert.rejects(() => main(args), /Usage: knotplane git watch|Use exactly one|Git watch paths|--paths must contain|--paths requires value/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("GitHub App CLI refuses uninstalled and ambiguous repository selections", async () => {
   const originalFetch = globalThis.fetch;
   const originalWrite = process.stdout.write;

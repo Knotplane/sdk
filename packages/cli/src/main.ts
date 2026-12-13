@@ -16,6 +16,7 @@ const githubRepositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const gitBranchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 const gitSubdirectoryPattern = /^(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]{1,160}$/;
 const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const connectionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
@@ -396,6 +397,17 @@ async function commandGit(args: ParsedArgs): Promise<void> {
     process.stdout.write("Git connection removed.\n");
     return;
   }
+  if (action === "watch") {
+    const id = args.positionals[1];
+    if (!id || args.positionals.length !== 2 || !connectionIdPattern.test(id)) throw new Error("Usage: knotplane git watch <connection-id> --paths path[,path] | --all");
+    const hasAll = args.flags.has("all");
+    const all = hasFlag(args, "all");
+    const paths = getFlag(args, "paths");
+    if ((hasAll && !all) || (all && paths !== undefined) || (!all && paths === undefined)) throw new Error("Use exactly one of --paths path[,path] or --all");
+    const watchPaths = all ? [] : parseGitWatchPaths(paths as string);
+    process.stdout.write(JSON.stringify(await client.setGitWatchPaths(id, watchPaths), null, 2) + "\n");
+    return;
+  }
   if (action === "import") {
     const selector = args.positionals[1];
     if (!selector || args.positionals.length !== 2) throw new Error("Usage: knotplane git import <owner/repository> --environment <name-or-id> [--project name-or-id] [--name service-name] [--kind web|bot] [--port 3000] [--domain name[,name]] [--branch branch] [--subdirectory path] [--no-auto-deploy] [--no-previews]");
@@ -422,7 +434,7 @@ async function commandGit(args: ParsedArgs): Promise<void> {
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     return;
   }
-  if (action !== "link") throw new Error("Usage: knotplane git <repos|list|unlink|import|link>");
+  if (action !== "link") throw new Error("Usage: knotplane git <repos|list|unlink|watch|import|link>");
   const name = args.positionals[1];
   if (!name || args.positionals.length !== 2) throw new Error("Usage: knotplane git link <service> --repo owner/repository [--branch branch] [--auto-deploy] [--previews]");
   const appRepository = getFlag(args, "repo");
@@ -486,6 +498,22 @@ function parseDomains(value: string | undefined): string[] | undefined {
   if (!domains.length || domains.length > 20 || domains.some((domain) => !domainPattern.test(domain)) || new Set(domains).size !== domains.length)
     throw new Error("--domain must contain one to twenty unique DNS names separated by commas");
   return domains;
+}
+
+function parseGitWatchPaths(value: string): string[] {
+  const paths = value.split(",");
+  if (paths.length === 0 || paths.length > 32) throw new Error("--paths must contain one to 32 repository paths separated by commas");
+  const unique = new Set<string>();
+  for (const path of paths) {
+    const characters = [...path];
+    const segments = path.split("/");
+    const forbidden = path.includes("\\") || path.includes(",") || /[\u0000-\u001F\u007F-\u009F*?\[\]{}]/.test(path);
+    if (characters.length < 1 || characters.length > 256 || path !== path.trim() || path.startsWith("/") || path.endsWith("/") || forbidden || segments.some((segment) => !segment || segment === "." || segment === ".."))
+      throw new Error("Git watch paths must be relative exact paths without globs, empty segments, or traversal");
+    if (unique.has(path)) throw new Error("Git watch paths cannot contain duplicates");
+    unique.add(path);
+  }
+  return paths;
 }
 
 /** Plans only a service's RPC contract/bindings; ordinary Change approval and
@@ -1005,6 +1033,7 @@ function printHelp(): void {
     "  preview --from environment --name preview-name [--project name-or-id] [--ttl-hours 24] [--url URL]",
     "  close <preview-environment-id> [--url URL]",
     "  git repos [--url URL]",
+    "  git watch <connection-id> --paths path[,path] | --all [--url URL]",
     "  git import <owner/repository> --environment name-or-id [--project name-or-id] [--name service-name] [--kind web|bot] [--port 3000] [--domain name[,name]] [--branch branch] [--subdirectory path] [--no-auto-deploy] [--no-previews]",
     "  git link <service> --repo owner/repository [--branch branch] [--auto-deploy] [--previews]",
     "  git link <service> --repository-id id --branch branch --secret-stdin [--auto-deploy] [--previews]",
