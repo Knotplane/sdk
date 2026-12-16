@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
 import { createClient, type RedisClientType } from "redis";
-import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, EnvironmentSyncSelection, GitConnection, GitSource, Operation, ProjectState, RPCBinding, RPCContract, ResourceType, ServiceKind, ServiceLimits } from "@knotplane/core";
+import type { BindingKind, BindingManifest, BindingValues, Change, ChangeRequest, Environment, EnvironmentSyncSelection, GitConnection, GitSource, Operation, ProjectState, RPCBinding, RPCContract, ResourceType, ServiceKind, ServiceLimits, ServiceVolume } from "@knotplane/core";
 
 export type { BindingManifest, BindingValues, Change, ChangeRequest, Environment, EnvironmentSyncSelection, GitConnection, RPCBinding, RPCContract } from "@knotplane/core";
 
@@ -38,6 +38,16 @@ export type GitHubAppImport = { change: Change; repository: string; branch: stri
 export type SharedVariableMetadata = { names: string[]; version: string };
 export type SharedVariableUpdate = { version: string; set?: Readonly<Record<string, string>>; unset?: readonly string[] };
 export type SharedVariableScope = "projects" | "environments";
+export type TeamRole = "owner" | "admin" | "developer" | "viewer";
+/** Team membership is metadata only; no credentials or session material are exposed. */
+export type TeamMember = { id: string; email: string | null; displayName?: string | null; role: TeamRole; projectId?: string | null; environmentId?: string | null; createdAt?: number };
+export type TeamInvitation = { id: string; email: string; role: Exclude<TeamRole, "owner">; projectId?: string | null; environmentId?: string | null; expiresAt?: number; createdAt?: number };
+export type TeamInvitationInput = { email: string; role: "admin" | "developer" | "viewer"; projectId?: string; environmentId?: string; expiresAt?: number };
+export type TeamDetails = { members: TeamMember[]; invitations: TeamInvitation[] };
+export type TeamInvitationResult = { invitation: TeamInvitation; /** Display once; callers must not write this to config or logs. */ token: string };
+export type ServiceConsoleResult = { exitCode: number; output: string; truncated: boolean };
+/** A short-lived, loopback-only tunnel grant. The token is never persisted by the SDK. */
+export type ServiceTunnel = { host: "127.0.0.1"; port: number; token: string; expiresAt: number; servicePort: number; protocol: "knotplane-tunnel/1" };
 
 export class KnotplaneApiError extends Error {
   readonly status: number;
@@ -45,7 +55,7 @@ export class KnotplaneApiError extends Error {
 }
 
 type SessionStore = { load(): Promise<string | null>; save(value: string | null): Promise<void> };
-type RequestOptions = { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string; browserOrigin?: boolean };
+type RequestOptions = { method?: "GET" | "POST" | "DELETE"; body?: unknown; idempotencyKey?: string; browserOrigin?: boolean };
 const platformRoutePattern = /^[a-z][A-Za-z0-9_-]{0,62}$/;
 const githubRepositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
@@ -56,7 +66,10 @@ export type PlatformDomain =
   | "queues" | "cron" | "mail" | "actors" | "workflows" | "templates"
   | "policies" | "pitr" | "alerts"
   | "workers" | "sessions" | "functions" | "usage" | "bindings"
-  | "app-tools" | "scale" | "plugins" | "mcp";
+  | "app-tools" | "scale" | "plugins" | "mcp"
+  | "s3" | "access" | "rate-limits" | "http-cache"
+  | "streams" | "pipelines" | "analytics" | "secrets" | "flags"
+  | "ai-gateway" | "vectors" | "images" | "browser";
 
 export type PlatformApproval = { id: string; specHash: string; expiresAt: number };
 export type PlatformApprovalRequired = { approvalRequired: true; approval: PlatformApproval };
@@ -73,6 +86,19 @@ export type PlatformScope = { environmentId: string; groupId?: string };
 export type PlatformDomainClient = {
   call<T = unknown>(action: string, input?: Record<string, unknown>): Promise<PlatformResult<T>>;
   approve<T = unknown>(action: string, approval: PlatformApproval): Promise<T>;
+};
+export type RouteAccessInput = { serviceId: string; pathPrefix: string; mode: "public" | "member"; rateLimitId?: string; cachePolicyId?: string };
+export type RateLimitInput = { serviceId: string; name: string; limit: number; windowSeconds: number; key: "ip" | "token" | "user" };
+export type HttpCacheInput = { serviceId: string; name: string; ttlSeconds: number };
+export type StreamSchema = Record<string, { type: "string" | "number" | "boolean" | "object" | "array"; required?: boolean }>;
+export type VectorValue = { key: string; values: readonly number[]; metadata?: Record<string, unknown> };
+export type AiBindingInput = { name: string; provider: "openai-compatible"; endpoint: string; model: string; region: string; maxRequestsPerMinute?: number; budgetMicroUsd?: number; timeoutMs?: number; maxRetries?: number; storeResponses?: boolean };
+export type S3ProviderInput = { endpoint: string; region?: string; bucket: string; prefix?: string; accessKeyId: string; secretAccessKey: string };
+export type ServiceConfigBindings = {
+  /** Uses a service capability whose audience must be `service:<uuid>`. */
+  secrets: { read(input: { name: string }): Promise<{ name: string; value: string; version: number; expiresAt: number }> };
+  /** Uses the same bound service capability; no service ID can be supplied. */
+  flags: { evaluate(input: { name: string; subject: string }): Promise<{ name: string; enabled: boolean; version: number }> };
 };
 
 export type SandboxRunInput = {
@@ -168,6 +194,32 @@ export type PlatformResources = {
     revoke(input: { toolId: string }): Promise<PlatformResult<AppToolDefinition>>;
     invoke(input: { toolId: string; input: Record<string, unknown> }): Promise<PlatformResult<unknown>>;
   };
+  routePolicies: {
+    access: { create(input: RouteAccessInput): Promise<PlatformResult<{ id: string }>>; update(input: RouteAccessInput & { id: string }): Promise<PlatformResult<{ id: string }>>; remove(input: { serviceId: string; id: string }): Promise<PlatformResult<{ deleted: true }>>; issue(input: { policyId: string; userId: string; ttlSeconds?: number }): Promise<PlatformResult<{ token: string; expiresAt: number }>>; };
+    rateLimits: { create(input: RateLimitInput): Promise<PlatformResult<{ id: string }>>; update(input: RateLimitInput & { id: string }): Promise<PlatformResult<{ id: string }>>; remove(input: { serviceId: string; id: string }): Promise<PlatformResult<{ deleted: true }>>; };
+    httpCache: { create(input: HttpCacheInput): Promise<PlatformResult<{ id: string }>>; update(input: HttpCacheInput & { id: string }): Promise<PlatformResult<{ id: string }>>; purge(input: { serviceId: string; id: string }): Promise<PlatformResult<{ purged: true }>>; remove(input: { serviceId: string; id: string }): Promise<PlatformResult<{ deleted: true }>>; };
+  };
+  streams: {
+    create(input: { name: string; retentionMs?: number; schema?: StreamSchema }): Promise<PlatformResult<unknown>>;
+    list(): Promise<PlatformResult<unknown>>; publish(input: { streamId: string; body: Record<string, unknown>; sourceId?: string }): Promise<PlatformResult<unknown>>;
+    subscribe(input: { streamId: string; name: string }): Promise<PlatformResult<unknown>>;
+    consume(input: { streamId: string; subscriberId: string; limit?: number }): Promise<PlatformResult<unknown>>;
+    ack(input: { streamId: string; subscriberId: string; sequence: number }): Promise<PlatformResult<unknown>>;
+    replay(input: { streamId: string; subscriberId: string; fromSequence?: number }): Promise<PlatformResult<unknown>>;
+    deadLetters(input: { streamId: string; limit?: number }): Promise<PlatformResult<unknown>>;
+  };
+  pipelines: { create(input: { name: string; streamId: string; transform: Record<string, unknown>; sink: { domain: "documents" | "buckets"; resourceId: string } }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; get(input: { pipelineId: string }): Promise<PlatformResult<unknown>>; run(input: { pipelineId: string; limit?: number }): Promise<PlatformResult<unknown>>; };
+  analytics: { query(input?: { pipelineId?: string; from?: number; to?: number; limit?: number }): Promise<PlatformResult<unknown>>; };
+  configuration: {
+    secrets: { create(input: { name: string; value: string; serviceId: string; expiresInSeconds?: number }): Promise<PlatformResult<unknown>>; rotate(input: { secretId: string; value: string; expiresInSeconds?: number }): Promise<PlatformResult<unknown>>; revoke(input: { secretId: string; versionId?: string }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; };
+    flags: { create(input: { name: string; serviceId: string; enabled?: boolean; rolloutPercent?: number; targets?: readonly string[] }): Promise<PlatformResult<unknown>>; update(input: { flagId: string; enabled?: boolean; rolloutPercent?: number; targets?: readonly string[] }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; history(input: { flagId: string }): Promise<PlatformResult<unknown>>; remove(input: { flagId: string }): Promise<PlatformResult<unknown>>; };
+  };
+  ai: {
+    configure(input: AiBindingInput & { credential: string }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; setModel(input: { bindingId: string; model: string }): Promise<PlatformResult<unknown>>; invoke(input: { bindingId: string; input: unknown; maxOutputTokens?: number; idempotencyKey?: string }): Promise<PlatformResult<unknown>>; usage(input: { bindingId: string }): Promise<PlatformResult<unknown>>; remove(input: { bindingId: string }): Promise<PlatformResult<unknown>>;
+    vectors: { create(input: { name: string; dimension: number; maxVectors?: number; maxBytes?: number }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; upsert(input: { indexId: string; namespace?: string; vectors: readonly VectorValue[] }): Promise<PlatformResult<unknown>>; query(input: { indexId: string; namespace?: string; values: readonly number[]; topK?: number; filter?: Record<string, unknown> }): Promise<PlatformResult<unknown>>; remove(input: { indexId: string; namespace?: string; keys?: readonly string[] }): Promise<PlatformResult<unknown>>; usage(input: { indexId: string }): Promise<PlatformResult<unknown>>; };
+  };
+  s3: { create(input: { name: string; quotaBytes?: number; versioning?: boolean; ttlMs?: number; provider?: S3ProviderInput }): Promise<PlatformResult<unknown>>; list(): Promise<PlatformResult<unknown>>; get(input: { storeId: string }): Promise<PlatformResult<unknown>>; update(input: { storeId: string; expectedRevision: number; quotaBytes?: number; versioning?: boolean; ttlMs?: number; provider?: S3ProviderInput }): Promise<PlatformResult<unknown>>; remove(input: { storeId: string; expectedRevision: number }): Promise<PlatformResult<unknown>>; listObjects(input: { storeId: string; prefix?: string; limit?: number }): Promise<PlatformResult<unknown>>; versions(input: { storeId: string; key: string }): Promise<PlatformResult<unknown>>; presign(input: { storeId: string; operation: "get" | "put" | "list" | "delete" | "multipart-create" | "multipart-upload" | "multipart-complete"; key?: string; prefix?: string; versionId?: string; uploadId?: string; partNumber?: number; expiresInMs?: number }): Promise<PlatformResult<unknown>>; };
+  media: { image(input: { storeId: string; sourceKey: string; resultKey?: string; format?: "png" | "jpeg" | "webp" | "avif"; width?: number; height?: number; quality?: number; fit?: "cover" | "contain" | "inside" | "outside" }): Promise<PlatformResult<unknown>>; browserCapture(input: { storeId: string; sourceKey: string; url: string; resultKey?: string; format?: "png" | "jpeg" | "webp"; width?: number; height?: number; quality?: number }): Promise<PlatformResult<unknown>>; browserPdf(input: { storeId: string; sourceKey: string; url: string; resultKey?: string; width?: number; height?: number }): Promise<PlatformResult<unknown>>; };
 };
 
 /** Typed named entry points mirror the Platform resource families. */
@@ -181,6 +233,9 @@ export type PlatformApi = {
   /** The app-tools gateway; named tools are exposed on platformResources().tools. */
   appTools: PlatformDomainClient;
   scale: PlatformDomainClient; plugins: PlatformDomainClient; mcp: PlatformDomainClient;
+  s3: PlatformDomainClient; access: PlatformDomainClient; rateLimits: PlatformDomainClient; httpCache: PlatformDomainClient;
+  streams: PlatformDomainClient; pipelines: PlatformDomainClient; analytics: PlatformDomainClient; secrets: PlatformDomainClient; flags: PlatformDomainClient;
+  aiGateway: PlatformDomainClient; vectors: PlatformDomainClient; images: PlatformDomainClient; browser: PlatformDomainClient;
 };
 
 export type PlatformGroup = { id: string; environmentId: string; name: string; expiresAt: number | null; pinned: boolean; state: "active" | "deleting" | "deleted"; createdAt: number };
@@ -206,6 +261,16 @@ export class PlatformCapabilityClient {
       audience: this.capability.audience,
     }, this.capability.token);
   }
+  /** Named application bindings for a single authenticated service identity.
+   * The client rejects a non-service audience before issuing a network call. */
+  serviceBindings(): ServiceConfigBindings {
+    if (!/^service:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(this.capability.audience))
+      throw new Error("Named configuration bindings require a service:<uuid> capability audience");
+    return Object.freeze({
+      secrets: Object.freeze({ read: (input: { name: string }) => this.call<{ name: string; value: string; version: number; expiresAt: number }>("secrets", "read", input) }),
+      flags: Object.freeze({ evaluate: (input: { name: string; subject: string }) => this.call<{ name: string; enabled: boolean; version: number }>("flags", "evaluate", input) }),
+    });
+  }
 }
 
 export class ControlClient {
@@ -220,6 +285,54 @@ export class ControlClient {
   async login(password: string): Promise<void> {
     const response = await this.request("/login", { method: "POST", body: { password } });
     if (!response.ok) await this.throwFor(response);
+    await this.saveSessionCookie(response);
+  }
+  /** Signs in an invited team member. Server-side scopes limit every later request. */
+  async loginTeam(email: string, password: string): Promise<void> {
+    const response = await this.request("/team/login", { method: "POST", body: { email, password } });
+    if (!response.ok) await this.throwFor(response);
+    await this.saveSessionCookie(response);
+  }
+  /** Redeems a one-time invitation token and persists only the issued session. */
+  async redeemTeamInvitation(token: string, password: string, displayName?: string): Promise<void> {
+    const response = await this.request("/team/invitations/redeem", { method: "POST", body: { token, password, ...(displayName === undefined ? {} : { displayName }) } });
+    if (!response.ok) await this.throwFor(response);
+    await this.saveSessionCookie(response);
+  }
+  /** Owner-only team directory and pending invitation metadata. */
+  async team(): Promise<TeamDetails> { return this.json("/team"); }
+  /** Owner-only invitation creation. The returned token is one-time sensitive output. */
+  async inviteTeamMember(input: TeamInvitationInput): Promise<TeamInvitationResult> {
+    return this.json("/team/invitations", { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
+  async deleteTeamInvitation(id: string): Promise<void> {
+    const response = await this.request(`/team/invitations/${encodeURIComponent(id)}`, { method: "DELETE", idempotencyKey: randomUUID(), browserOrigin: true });
+    if (!response.ok) await this.throwFor(response);
+  }
+  /** Removes one scoped membership. Project scope is mandatory; omit the
+   * environment only to remove the project-wide membership. */
+  async deleteTeamMember(id: string, scope: { projectId: string; environmentId?: string }): Promise<void> {
+    if (!scope.projectId || scope.projectId.length > 128 || (scope.environmentId !== undefined && (!scope.environmentId || scope.environmentId.length > 128))) throw new Error("Team membership removal needs a valid project scope");
+    const response = await this.request(`/team/members/${encodeURIComponent(id)}`, { method: "DELETE", body: { projectId: scope.projectId, ...(scope.environmentId === undefined ? {} : { environmentId: scope.environmentId }) }, idempotencyKey: randomUUID(), browserOrigin: true });
+    if (!response.ok) await this.throwFor(response);
+  }
+  /** Owner-only Prometheus/OpenMetrics scrape. No browser-origin header is added. */
+  async metrics(): Promise<string> {
+    const response = await this.request("/observability/metrics", { method: "GET" });
+    if (!response.ok) await this.throwFor(response);
+    return response.text();
+  }
+  /** Owner-only redacted audit metadata. Values, payloads and secret material are absent. */
+  async audit(limit?: number): Promise<{ events: Array<{ id: string; actor: string; action: string; targetId: string | null; createdAt: number }> }> {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000)) throw new Error("Audit limit must be an integer from 1 to 1000");
+    const query = limit === undefined ? "" : `?limit=${limit}`;
+    return this.json(`/observability/audit${query}`);
+  }
+  /** Owner-only, operator-configured OTLP metrics export. It accepts no endpoint or credentials from a caller. */
+  async exportOtlpMetrics(): Promise<{ exported: number }> {
+    return this.json("/observability/metrics/export", { method: "POST", body: {}, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
+  private async saveSessionCookie(response: Response): Promise<void> {
     const cookies = response.headers.getSetCookie?.() ?? [response.headers.get("set-cookie") ?? ""];
     const cookie = cookies.map((item) => item.match(/(?:^|,\s*)kp_session=([^;]+)/)?.[1]).find((item): item is string => Boolean(item));
     if (!cookie) throw new KnotplaneApiError(500, "Control Plane did not issue a session cookie");
@@ -248,7 +361,21 @@ export class ControlClient {
       method: "POST", body: { version: input.version, set, unset }, idempotencyKey: randomUUID(), browserOrigin: true,
     });
   }
-  async createResource(environmentId: string, name: string, type: ResourceType): Promise<{ resourceId: string; operationId: string }> { return this.json("/resources", { method: "POST", body: { environmentId, name, type }, idempotencyKey: randomUUID() }); }
+  /** Creates a managed resource. PostgreSQL may opt into immutable PgBouncer at creation. */
+  async createResource(environmentId: string, name: string, type: ResourceType, options: { pool?: "pgbouncer" } = {}): Promise<{ resourceId: string; operationId: string }> {
+    if (options.pool !== undefined && (type !== "postgresql" || options.pool !== "pgbouncer")) throw new Error("Only PostgreSQL supports the pgbouncer pool option");
+    return this.json("/resources", { method: "POST", body: { environmentId, name, type, ...options }, idempotencyKey: randomUUID() });
+  }
+  /** Owner-only, bounded command execution for a running managed service. */
+  async serviceConsole(serviceId: string, command: readonly string[]): Promise<ServiceConsoleResult> {
+    if (!validArgv(command)) throw new Error("Service console command must be a safe non-empty argv array");
+    return this.json(`/services/${encodeURIComponent(serviceId)}/console`, { method: "POST", body: { command: [...command] }, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
+  /** Owner-only issuance of a short-lived tunnel grant. The Agent keeps the service private. */
+  async createServiceTunnel(serviceId: string, input: { port?: number; ttlMs?: number } = {}): Promise<ServiceTunnel> {
+    if ((input.port !== undefined && (!Number.isInteger(input.port) || input.port < 1 || input.port > 65_535)) || (input.ttlMs !== undefined && (!Number.isInteger(input.ttlMs) || input.ttlMs < 1_000 || input.ttlMs > 3_600_000))) throw new Error("Service tunnel options are invalid");
+    return this.json(`/services/${encodeURIComponent(serviceId)}/tunnel`, { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
   async deployService(environmentId: string, name: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json("/services", { method: "POST", body: { environmentId, name, ...spec }, idempotencyKey: randomUUID() }); }
   async updateService(serviceId: string, spec: ServiceDeployment): Promise<{ serviceId: string; operationId: string }> { return this.json(`/services/${encodeURIComponent(serviceId)}/deploy`, { method: "POST", body: spec, idempotencyKey: randomUUID() }); }
   /** Plans an RPC contract/binding update while preserving every other service field. */
@@ -375,6 +502,9 @@ export class ControlClient {
       policies: make("policies"), pitr: make("pitr"), alerts: make("alerts"),
       workers: make("workers"), sessions: make("sessions"), functions: make("functions"), usage: make("usage"), bindings: make("bindings"),
       appTools: make("app-tools"), scale: make("scale"), plugins: make("plugins"), mcp: make("mcp"),
+      s3: make("s3"), access: make("access"), rateLimits: make("rate-limits"), httpCache: make("http-cache"),
+      streams: make("streams"), pipelines: make("pipelines"), analytics: make("analytics"), secrets: make("secrets"), flags: make("flags"),
+      aiGateway: make("ai-gateway"), vectors: make("vectors"), images: make("images"), browser: make("browser"),
     };
   }
   /** Named helpers for the bounded P2 platform APIs. Writes keep approval
@@ -409,6 +539,26 @@ export class ControlClient {
         revoke: (value) => this.platform<AppToolDefinition>("app-tools", "revoke", input(value)),
         invoke: (value) => this.platform("app-tools", "invoke", input(value)),
       },
+      routePolicies: {
+        access: { create: (value) => this.platform("access", "create", input(value)), update: (value) => this.platform("access", "update", input(value)), remove: (value) => this.platform("access", "delete", input(value)), issue: (value) => this.platform("access", "issue", input(value)) },
+        rateLimits: { create: (value) => this.platform("rate-limits", "create", input(value)), update: (value) => this.platform("rate-limits", "update", input(value)), remove: (value) => this.platform("rate-limits", "delete", input(value)) },
+        httpCache: { create: (value) => this.platform("http-cache", "create", input(value)), update: (value) => this.platform("http-cache", "update", input(value)), purge: (value) => this.platform("http-cache", "purge", input(value)), remove: (value) => this.platform("http-cache", "delete", input(value)) },
+      },
+      streams: {
+        create: (value) => this.platform("streams", "create", input(value)), list: () => this.platform("streams", "list", input({})), publish: (value) => this.platform("streams", "publish", input(value)), subscribe: (value) => this.platform("streams", "subscribe", input(value)), consume: (value) => this.platform("streams", "consume", input(value)), ack: (value) => this.platform("streams", "ack", input(value)), replay: (value) => this.platform("streams", "replay", input(value)), deadLetters: (value) => this.platform("streams", "deadLetters", input(value)),
+      },
+      pipelines: { create: (value) => this.platform("pipelines", "create", input(value)), list: () => this.platform("pipelines", "list", input({})), get: (value) => this.platform("pipelines", "get", input(value)), run: (value) => this.platform("pipelines", "run", input(value)) },
+      analytics: { query: (value = {}) => this.platform("analytics", "query", input(value)) },
+      configuration: {
+        secrets: { create: (value) => this.platform("secrets", "create", input(value)), rotate: (value) => this.platform("secrets", "rotate", input(value)), revoke: (value) => this.platform("secrets", "revoke", input(value)), list: () => this.platform("secrets", "list", input({})) },
+        flags: { create: (value) => this.platform("flags", "create", input({ ...value, targets: value.targets === undefined ? undefined : [...value.targets] })), update: (value) => this.platform("flags", "update", input({ ...value, targets: value.targets === undefined ? undefined : [...value.targets] })), list: () => this.platform("flags", "list", input({})), history: (value) => this.platform("flags", "history", input(value)), remove: (value) => this.platform("flags", "remove", input(value)) },
+      },
+      ai: {
+        configure: (value) => this.platform("ai-gateway", "configure", input(value)), list: () => this.platform("ai-gateway", "list", input({})), setModel: (value) => this.platform("ai-gateway", "setModel", input(value)), invoke: (value) => this.platform("ai-gateway", "invoke", input(value)), usage: (value) => this.platform("ai-gateway", "usage", input(value)), remove: (value) => this.platform("ai-gateway", "delete", input(value)),
+        vectors: { create: (value) => this.platform("vectors", "create", input(value)), list: () => this.platform("vectors", "list", input({})), upsert: (value) => this.platform("vectors", "upsert", input({ ...value, vectors: value.vectors.map((vector) => ({ ...vector, values: [...vector.values] })) })), query: (value) => this.platform("vectors", "query", input({ ...value, values: [...value.values] })), remove: (value) => this.platform("vectors", "delete", input({ ...value, keys: value.keys === undefined ? undefined : [...value.keys] })), usage: (value) => this.platform("vectors", "usage", input(value)) },
+      },
+      s3: { create: (value) => this.platform("s3", "create", input(value)), list: () => this.platform("s3", "list", input({})), get: (value) => this.platform("s3", "get", input(value)), update: (value) => this.platform("s3", "update", input(value)), remove: (value) => this.platform("s3", "deleteResource", input(value)), listObjects: (value) => this.platform("s3", "listObjects", input(value)), versions: (value) => this.platform("s3", "versions", input(value)), presign: (value) => this.platform("s3", "presign", input(value)) },
+      media: { image: (value) => this.platform("images", "transform", input(value)), browserCapture: (value) => this.platform("browser", "capture", input(value)), browserPdf: (value) => this.platform("browser", "pdf", input(value)) },
     };
   }
   private async json<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -464,6 +614,16 @@ function sharedVariableId(id: string): string {
   return encodeURIComponent(id);
 }
 
+function validArgv(command: readonly string[]): boolean {
+  if (!Array.isArray(command) || command.length < 1 || command.length > 64) return false;
+  let bytes = 0;
+  for (const item of command) {
+    if (typeof item !== "string" || !item || item.length > 1_024 || item.includes("\0") || item.includes("\n") || item.includes("\r")) return false;
+    bytes += item.length;
+  }
+  return Boolean(command[0]?.trim()) && bytes <= 8_192;
+}
+
 async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action: string, input: PlatformRequest, token: string): Promise<T> {
   validatePlatformRoute(domain, action);
   if (!/^kp_cap_[A-Za-z0-9_-]{20,}$/.test(token)) throw new Error("Knotplane capability token is invalid");
@@ -479,7 +639,7 @@ async function platformFetch<T>(baseUrl: string, domain: PlatformDomain, action:
   return await response.json() as T;
 }
 
-export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; rpc?: RPCContract; rpcBindings?: Readonly<Record<string, RPCBinding>>; limits?: ServiceLimits };
+export type ServiceDeployment = { image?: string; git?: GitSource; kind?: ServiceKind; port?: number; domains?: string[]; variables?: Record<string, string>; preDeploy?: string[]; command?: string[]; bindings?: Record<string, string>; links?: Record<string, string>; rpc?: RPCContract; rpcBindings?: Readonly<Record<string, RPCBinding>>; limits?: ServiceLimits; volumes?: readonly ServiceVolume[] };
 
 export type ServiceClient = { readonly origin: string; fetch(path: string, init?: RequestInit): Promise<Response> };
 const privateServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -574,7 +734,7 @@ function parseManifest(value: string | undefined): Record<string, BindingKind> {
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("manifest must be an object");
-    for (const item of Object.values(parsed as Record<string, unknown>)) if (item !== "postgresql" && item !== "valkey") throw new Error("manifest has an unknown binding type");
+    for (const item of Object.values(parsed as Record<string, unknown>)) if (item !== "postgresql" && item !== "valkey" && item !== "mysql" && item !== "mariadb") throw new Error("manifest has an unknown binding type");
     return parsed as Record<string, BindingKind>;
   } catch (error) { throw new Error(`Knotplane binding manifest is invalid: ${error instanceof Error ? error.message : "unknown error"}`); }
 }
@@ -584,4 +744,5 @@ function validateBindingValue(alias: string, kind: BindingKind, value: string): 
   try { url = new URL(value); } catch { throw new Error(`Knotplane binding ${alias} has an invalid URL`); }
   if (kind === "postgresql" && (url.protocol !== "postgres:" && url.protocol !== "postgresql:")) throw new Error(`Knotplane binding ${alias} must be a PostgreSQL URL`);
   if (kind === "valkey" && (url.protocol !== "redis:" && url.protocol !== "rediss:")) throw new Error(`Knotplane binding ${alias} must be a Valkey URL`);
+  if ((kind === "mysql" || kind === "mariadb") && (url.protocol !== "mysql:" && url.protocol !== "mysqls:")) throw new Error(`Knotplane binding ${alias} must be a MySQL-compatible URL`);
 }

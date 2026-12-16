@@ -41,9 +41,12 @@ export function validateProject(value: unknown): asserts value is ProjectDefinit
   for (const [name, definition] of Object.entries(resources)) {
     if (!resourceKeyPattern.test(name)) throw new Error(`Invalid resource key: ${name}`);
     if (!definition || typeof definition !== "object" || Array.isArray(definition)) throw new Error(`Resource ${name} must be an object`);
-    const type = (definition as Record<string, unknown>).type;
-    if (type !== "postgresql" && type !== "valkey") throw new Error(`Resource ${name} has an unsupported type`);
-    const resourceName = (definition as Record<string, unknown>).name;
+    const rawDefinition = definition as Record<string, unknown>;
+    if (Object.keys(rawDefinition).some((key) => key !== "type" && key !== "name" && key !== "pool")) throw new Error(`Resource ${name} has an unknown field`);
+    const type = rawDefinition.type;
+    if (type !== "postgresql" && type !== "valkey" && type !== "mysql" && type !== "mariadb") throw new Error(`Resource ${name} has an unsupported type`);
+    if (rawDefinition.pool !== undefined && (type !== "postgresql" || rawDefinition.pool !== "pgbouncer")) throw new Error(`Resource ${name} has an invalid pool`);
+    const resourceName = rawDefinition.name;
     const resolvedName = resourceName ?? defaultResourceName(name);
     if (typeof resolvedName !== "string" || !resourceNamePattern.test(resolvedName)) throw new Error(`Resource ${name} has an invalid platform name`);
     if (normalizedResourceNames.has(resolvedName)) throw new Error(`Resource platform name is duplicated: ${resolvedName}`);
@@ -76,7 +79,7 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
     if (source.subdirectory !== undefined && (typeof source.subdirectory !== "string" || source.subdirectory.startsWith("/") || source.subdirectory.includes("..") || !gitSubdirectoryPattern.test(source.subdirectory))) throw new Error(`Service ${name} has an invalid Git subdirectory`);
   }
   if ((typeof image === "string") === (git !== undefined)) throw new Error(`Service ${name} needs exactly one of image or git`);
-  if (service.kind !== undefined && service.kind !== "web" && service.kind !== "bot") throw new Error(`Service ${name} has an invalid kind`);
+  if (service.kind !== undefined && service.kind !== "web" && service.kind !== "bot" && service.kind !== "job") throw new Error(`Service ${name} has an invalid kind`);
   const kind = service.kind ?? "bot";
   if (kind === "web") {
     if (!Number.isInteger(service.port) || (service.port as number) < 1 || (service.port as number) > 65535) throw new Error(`Web service ${name} requires a port`);
@@ -86,13 +89,17 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
       if (domains.some((domain) => !domainPattern.test(domain)) || new Set(domains).size !== domains.length) throw new Error(`Service ${name} has an invalid domain`);
     }
   } else if (service.port !== undefined || service.domains !== undefined) {
-    throw new Error(`Bot service ${name} cannot define port or domains`);
+    throw new Error(`${kind === "job" ? "Job" : "Bot"} service ${name} cannot define port or domains`);
   }
   const bindings = validateResourceBindings(service.bindings, `Service ${name} bindings`, resources);
   const links = validateServiceBindings(service.bindings, `Service ${name} bindings`);
   const rpcBindings = validateRPCBindingsShape(service.rpcBindings, `Service ${name} RPC bindings`);
   const variables = validateEnvironmentMap(service.variables, `Service ${name} variables`, undefined, false);
   validatePreDeploy(service.preDeploy, name);
+  validateCommand(service.command, name, kind === "job");
+  if (kind === "job" && (service.preDeploy !== undefined || service.rpc !== undefined || rpcBindings.size > 0 || links.size > 0)) {
+    throw new Error(`Job service ${name} cannot define preDeploy, RPC, RPC bindings, or service links`);
+  }
   validateRPCContract(name, kind, service.port, service.rpc);
   if (bindings.has(reservedBindingManifest) || variables.has(reservedBindingManifest)) throw new Error(`Service ${name} cannot set ${reservedBindingManifest}`);
   if (bindings.has(reservedRpcManifest) || links.has(reservedRpcManifest) || rpcBindings.has(reservedRpcManifest) || variables.has(reservedRpcManifest)) throw new Error(`Service ${name} cannot set ${reservedRpcManifest}`);
@@ -105,6 +112,17 @@ function validateService(name: string, value: unknown, resources: Set<string>): 
     if (limits.cpu !== undefined && (typeof limits.cpu !== "number" || !Number.isFinite(limits.cpu) || limits.cpu <= 0 || limits.cpu > 64)) throw new Error(`Service ${name} has an invalid cpu limit`);
     if (limits.memoryMB !== undefined && (!Number.isInteger(limits.memoryMB) || (limits.memoryMB as number) < 16 || (limits.memoryMB as number) > 1_048_576)) throw new Error(`Service ${name} has an invalid memoryMB limit`);
     if (limits.pids !== undefined && (!Number.isInteger(limits.pids) || (limits.pids as number) < 16 || (limits.pids as number) > 1_000_000)) throw new Error(`Service ${name} has an invalid pids limit`);
+  }
+  if (service.volumes !== undefined) {
+    if (!Array.isArray(service.volumes) || service.volumes.length > 16) throw new Error(`Service ${name} volumes must contain at most 16 mounts`);
+    const names = new Set<string>(), paths = new Set<string>();
+    for (const volume of service.volumes) {
+      if (!volume || typeof volume !== "object" || Array.isArray(volume)) throw new Error(`Service ${name} has an invalid volume`);
+      const item = volume as Record<string, unknown>;
+      if (Object.keys(item).some((key) => key !== "name" && key !== "mountPath" && key !== "readOnly") || typeof item.name !== "string" || !resourceNamePattern.test(item.name) || typeof item.mountPath !== "string" || !/^\/(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]{1,240}$/.test(item.mountPath) || item.mountPath === "/" || item.mountPath.includes("//") || (item.readOnly !== undefined && typeof item.readOnly !== "boolean")) throw new Error(`Service ${name} has an invalid volume`);
+      if (names.has(item.name) || paths.has(item.mountPath)) throw new Error(`Service ${name} has duplicate volume mounts`);
+      names.add(item.name); paths.add(item.mountPath);
+    }
   }
 }
 
@@ -122,6 +140,24 @@ function validatePreDeploy(value: unknown, serviceName: string): void {
   }
   if (!(value[0] as string).trim()) throw new Error(`Service ${serviceName} preDeploy command needs an executable`);
   if (total > 8_192) throw new Error(`Service ${serviceName} preDeploy is too large`);
+}
+
+function validateCommand(value: unknown, serviceName: string, required: boolean): void {
+  if (value === undefined) {
+    if (required) throw new Error(`Job service ${serviceName} requires a command argv`);
+    return;
+  }
+  if (!Array.isArray(value) || value.length < 1 || value.length > 64 || value.some((argument) => typeof argument !== "string")) {
+    throw new Error(`Service ${serviceName} command must be a non-empty argv array with at most 64 entries`);
+  }
+  let total = 0;
+  for (const argument of value) {
+    const text = argument as string;
+    if (text.length === 0 || text.length > 1_024 || text.includes("\0") || text.includes("\n") || text.includes("\r")) throw new Error(`Service ${serviceName} command contains an invalid argv value`);
+    total += text.length;
+  }
+  if (!(value[0] as string).trim()) throw new Error(`Service ${serviceName} command needs an executable`);
+  if (total > 8_192) throw new Error(`Service ${serviceName} command is too large`);
 }
 
 function defaultResourceName(key: string): string { return key.toLowerCase().replaceAll("_", "-"); }

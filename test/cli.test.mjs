@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { filterBackups, hasServiceBindingCycle, main, resolvePostgreSQLResource, resolveService } from "../packages/cli/dist/main.js";
+import { assertImportHasNoVariableValues, computeDrift, exportConfiguration, filterBackups, hasServiceBindingCycle, main, parseTeamRedemptionInput, redactEnvironmentSnapshot, resolvePostgreSQLResource, resolveService } from "../packages/cli/dist/main.js";
 import { ControlClient, PlatformCapabilityClient } from "../packages/sdk/dist/index.js";
 
 const workspace = resolve(import.meta.dirname, "..");
@@ -41,6 +41,105 @@ test("tracked CLI bin wrapper dispatches help", () => {
   assert.match(output, /changes/);
   assert.match(output, /git link/);
   assert.match(output, /sync --from environment --to environment \[--services api,web\] \[--resources db\]/);
+});
+
+test("local dev refuses remote control URLs until the user explicitly opts in", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-dev-"));
+  await writeFile(join(directory, "knotplane.config.json"), JSON.stringify({ name: "sample", environment: "development", services: { api: { kind: "web", image: "nginx:alpine", port: 80 } } }), "utf8");
+  const remote = runCliFailure(directory, "dev", "--url", "https://control.example.com/api/v1");
+  assert.equal(remote.status, 1);
+  assert.match(remote.stderr, /--remote/);
+  const local = runCli(directory, "dev");
+  assert.match(local, /local development manifest/);
+  const manifest = JSON.parse(await readFile(join(directory, ".knotplane", "dev.json"), "utf8"));
+  assert.equal(manifest.remote, false);
+  assert.equal(manifest.environment, "development");
+  const command = JSON.stringify([process.execPath, "-e", "require('node:fs').writeFileSync('dev-bindings.json', JSON.stringify({ dev: process.env.KNOTPLANE_DEV, manifest: process.env.KNOTPLANE_BINDINGS, db: process.env.DB }))"]);
+  runCli(directory, "dev", "--run", "--service", "api", "--command-json", command);
+  const bindings = JSON.parse(await readFile(join(directory, "dev-bindings.json"), "utf8"));
+  assert.equal(bindings.dev, "1");
+  assert.equal(bindings.manifest, "{}");
+  assert.equal(bindings.db, undefined);
+});
+
+test("environment snapshots never contain values and drift identifies only desired-state metadata", () => {
+  const snapshot = redactEnvironmentSnapshot("sample", "staging", { project: ["API_TOKEN", "API_TOKEN", "bad-name"], environment: ["FEATURE_FLAG"] });
+  assert.deepEqual(snapshot.variables, { project: ["API_TOKEN"], environment: ["FEATURE_FLAG"] });
+  assert.equal(JSON.stringify(snapshot).includes("value"), false);
+  const state = {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [{ id: "staging", projectId: "project", name: "staging" }],
+    resources: [{ id: "db", environmentId: "staging", name: "db", type: "postgresql", state: "ready", lastError: null }, { id: "extra", environmentId: "staging", name: "extra", type: "valkey", state: "ready", lastError: null }],
+    services: [{ id: "api", environmentId: "staging", name: "api", image: "nginx:1.27", kind: "web", desired: "running", state: "running", containerId: null, lastError: null, operationId: null }],
+  };
+  const definition = { name: "sample", environment: "staging", resources: { DB: { type: "postgresql", name: "db" } }, services: { api: { kind: "web", image: "nginx:alpine", port: 80 }, worker: { image: "worker:local" } } };
+  assert.deepEqual(computeDrift(definition, state, state.environments[0]), [
+    { kind: "resource", name: "extra", change: "unexpected", fields: [] },
+    { kind: "service", name: "api", change: "different", fields: ["image"] },
+    { kind: "service", name: "worker", change: "missing", fields: [] },
+  ]);
+  const exported = exportConfiguration(state, state.projects[0], state.environments[0]);
+  assert.equal(exported.resources.DB.name, "db");
+  assert.equal(JSON.stringify(exported).includes("API_TOKEN"), false);
+});
+
+test("IaC import plans first, applies only with --apply, and rejects variable values", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-import-"));
+  await writeFile(join(directory, "safe.json"), JSON.stringify({ name: "sample", environment: "development", services: { api: { kind: "web", image: "nginx:alpine", port: 80 } } }), "utf8");
+  assert.throws(() => assertImportHasNoVariableValues({ name: "sample", services: { api: { image: "nginx:alpine", variables: { SECRET: "value" } } } }), /refuses service variable/);
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  let output = "";
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, method: options.method, body: options.body });
+    if (path.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "development", projectId: "project", name: "development" }], resources: [], services: [] });
+    if (path.endsWith("/changes") && options.method === "POST") return Response.json({ id: "change", environmentId: "development", status: "validated", baseRevision: "base", specHash: "hash", expiresAt: Date.now() + 1_000, items: [] });
+    if (path.endsWith("/changes/change/apply")) return Response.json({ id: "change", environmentId: "development", status: "applying", baseRevision: "base", specHash: "hash", expiresAt: Date.now() + 1_000, items: [] });
+    if (path.endsWith("/changes/change")) return Response.json({ id: "change", environmentId: "development", status: "applied", baseRevision: "base", specHash: "hash", expiresAt: Date.now() + 1_000, items: [] });
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  process.stdout.write = (value) => { output += String(value); return true; };
+  try {
+    await main(["import", join(directory, "safe.json"), "--url", "http://control.test/api/v1"]);
+    assert.equal(calls.some((call) => call.path.endsWith("/apply")), false);
+    await main(["import", join(directory, "safe.json"), "--apply", "--url", "http://control.test/api/v1"]);
+    assert.equal(calls.some((call) => call.path.endsWith("/apply")), true);
+    assert.match(output, /No changes applied/);
+  } finally { process.stdout.write = originalWrite; globalThis.fetch = originalFetch; }
+});
+
+test("P2J-N CLI aliases keep group scope and accept stream/AI/vector operations", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, body: options.body });
+    if (path.endsWith("/state")) return Response.json({ agentOnline: true, projects: [{ id: "project", name: "sample" }], environments: [{ id: "environment", projectId: "project", name: "development" }], resources: [], services: [] });
+    return Response.json({ ok: true });
+  };
+  process.stdout.write = () => true;
+  try {
+    const shared = ["--environment", "development", "--group", "group", "--project", "sample", "--url", "http://control.test/api/v1"];
+    await main(["streams", "ack", ...shared, "--data", '{"streamId":"stream","subscriberId":"subscriber","sequence":2}']);
+    await main(["ai", "setModel", ...shared, "--data", '{"bindingId":"binding","model":"gpt-4.1-mini"}']);
+    await main(["vectors", "query", ...shared, "--data", '{"indexId":"index","namespace":"tenant","values":[1,0]}']);
+    assert.deepEqual(calls.filter((call) => !call.path.endsWith("/state")).map((call) => call.path), ["/api/v1/platform/streams/ack", "/api/v1/platform/ai-gateway/setModel", "/api/v1/platform/vectors/query"]);
+    assert.deepEqual(JSON.parse(calls.find((call) => call.path.endsWith("/streams/ack")).body), { streamId: "stream", subscriberId: "subscriber", sequence: 2, environmentId: "environment", groupId: "group" });
+  } finally { process.stdout.write = originalWrite; globalThis.fetch = originalFetch; }
+});
+
+test("team redemption accepts credentials only from one stdin JSON document", async () => {
+  assert.deepEqual(parseTeamRedemptionInput('{"token":"invitation-token","password":"sufficient-password","displayName":"Developer"}'), { token: "invitation-token", password: "sufficient-password", displayName: "Developer" });
+  assert.throws(() => parseTeamRedemptionInput('{"token":"visible-token","password":"short"}'), /input is invalid/);
+  assert.throws(() => parseTeamRedemptionInput('{"token":"x","password":"sufficient-password","unexpected":true}'), /input is invalid/);
+  await assert.rejects(() => main(["team", "redeem", "visible-token", "--password-stdin"]), (error) => {
+    assert.doesNotMatch(error.message, /visible-token/);
+    return /token-stdin/.test(error.message);
+  });
 });
 
 test("selected sync uses the dedicated endpoint and rejects blank, duplicate, or unknown names before planning", async () => {

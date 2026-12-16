@@ -4,11 +4,17 @@
   "type": "module",
   "files": ["dist"],
   "scripts": { "prepack": "tsc -b" },
-  "exports": { "./postgres": { "types": "./dist/postgres.d.ts", "default": "./dist/postgres.js" } },
+  "exports": {
+    "./postgres": { "types": "./dist/postgres.d.ts", "default": "./dist/postgres.js" },
+    "./mysql": { "types": "./dist/mysql.d.ts", "default": "./dist/mysql.js" },
+    "./sqlite": { "types": "./dist/sqlite.d.ts", "default": "./dist/sqlite.js" }
+  },
   "dependencies": {
     "@knotplane/sdk": "0.0.1",
     "drizzle-orm": "^0.45.2",
     "pg": "^8.16.3"
   },
+  "peerDependencies": { "better-sqlite3": "^11.0.0 || ^12.0.0", "mysql2": "^3.0.0" },
+  "peerDependenciesMeta": { "better-sqlite3": { "optional": true }, "mysql2": { "optional": true } },
   "devDependencies": { "@types/pg": "^8.15.5" }
 }

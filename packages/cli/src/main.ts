@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { createConnection } from "node:net";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -10,6 +12,20 @@ import { ControlClient, isPlatformApprovalRequired, KnotplaneApiError, type Cont
 
 type ParsedArgs = { command: string | undefined; positionals: string[]; flags: Map<string, string | true> };
 type SessionFile = { url: string; cookie: string };
+type LinkFile = { version: 1; controlUrl: string; projectId: string; environmentId: string; project: string; environment: string };
+type EnvironmentSnapshot = {
+  format: "knotplane.environment/v1";
+  project: string;
+  environment: string;
+  exportedAt: string;
+  variables: { project: string[]; environment: string[] };
+};
+type ExportedConfiguration = {
+  name: string;
+  environment: string;
+  resources: Record<string, { type: string; name: string }>;
+  services: Record<string, Record<string, unknown>>;
+};
 const serviceNamePattern = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/;
 const importedServiceNamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const githubRepositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -22,14 +38,24 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
   switch (args.command) {
     case "init": await commandInit(args); return;
+    case "dev": await commandDev(args); return;
+    case "link": await commandLink(args); return;
+    case "env": await commandEnvironment(args); return;
+    case "export": await commandExport(args); return;
+    case "import": await commandImport(args); return;
+    case "drift": await commandDrift(args); return;
     case "login": await commandLogin(args); return;
     case "logout": await commandLogout(args); return;
+    case "team": await commandTeam(args); return;
+    case "metrics": case "audit": case "otlp": await commandObservability(args); return;
     case "state": await commandState(args); return;
     case "plan": await commandPlan(args); return;
     case "deploy": await commandDeploy(args); return;
     case "logs": await commandLogs(args); return;
     case "rollback": await commandRollback(args); return;
     case "restart": await commandRestart(args); return;
+    case "console": await commandServiceConsole(args); return;
+    case "tunnel": await commandServiceTunnel(args); return;
     case "backup": await commandBackup(args); return;
     case "backups": await commandBackups(args); return;
     case "restore": await commandRestore(args); return;
@@ -46,6 +72,19 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "queue": await commandPlatformAlias(args, "queues"); return;
     case "cron": await commandPlatformAlias(args, "cron"); return;
     case "mail": await commandPlatformAlias(args, "mail"); return;
+    case "secrets": await commandSecrets(args); return;
+    case "flags": await commandPlatformAlias(args, "flags"); return;
+    case "s3": await commandPlatformAlias(args, "s3"); return;
+    case "access": await commandPlatformAlias(args, "access"); return;
+    case "rate-limits": await commandPlatformAlias(args, "rate-limits"); return;
+    case "http-cache": await commandPlatformAlias(args, "http-cache"); return;
+    case "streams": await commandPlatformAlias(args, "streams"); return;
+    case "pipelines": await commandPlatformAlias(args, "pipelines"); return;
+    case "analytics": await commandPlatformAlias(args, "analytics"); return;
+    case "ai": await commandPlatformAlias(args, "ai-gateway"); return;
+    case "vectors": await commandPlatformAlias(args, "vectors"); return;
+    case "images": await commandPlatformAlias(args, "images"); return;
+    case "browser": await commandPlatformAlias(args, "browser"); return;
     case "template": await commandPlatformAlias(args, "templates"); return;
     case "database": await commandPlatformAlias(args, "databases"); return;
     case "document": await commandPlatformAlias(args, "documents"); return;
@@ -145,6 +184,283 @@ async function commandInit(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Created ${target}\n`);
 }
 
+/**
+ * Verifies a configuration for local development without contacting a remote
+ * Control Plane. A remote Control URL is deliberately opt-in because `dev`
+ * should never turn a local edit into a production deployment.
+ */
+async function commandDev(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["file", "url", "remote", "run", "command-json", "service", "cwd"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown dev option: --${flag}`);
+  if (args.positionals.length > 0) throw new Error("Usage: knotplane dev [--file knotplane.config.json] [--url http://127.0.0.1:4310/api/v1] [--remote] [--run --command-json '[\"npm\",\"run\",\"dev\"]']");
+  const file = resolve(process.cwd(), getFlag(args, "file") ?? "knotplane.config.json");
+  const project = await loadProject({ ...args, positionals: [file] });
+  const url = getFlag(args, "url") ?? "http://127.0.0.1:4310/api/v1";
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { throw new Error("--url must be an absolute HTTP(S) Control URL"); }
+  const local = parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1");
+  if (!local && !hasFlag(args, "remote")) throw new Error("knotplane dev accepts a loopback Control URL. Pass --remote explicitly to use a remote Control Plane.");
+  const manifest = {
+    format: "knotplane.dev/v1",
+    config: file,
+    controlUrl: parsed.toString().replace(/\/$/, ""),
+    remote: !local,
+    project: project.name,
+    environment: project.environment ?? "development",
+  };
+  const directory = resolve(process.cwd(), ".knotplane");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await writeFile(resolve(directory, "dev.json"), JSON.stringify(manifest, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  await chmod(resolve(directory, "dev.json"), 0o600);
+  if (!hasFlag(args, "run")) {
+    if (getFlag(args, "command-json") !== undefined || getFlag(args, "service") !== undefined || getFlag(args, "cwd") !== undefined) throw new Error("--command-json, --service, and --cwd require --run");
+    process.stdout.write(`Prepared ${manifest.remote ? "explicit remote" : "local"} development manifest for ${manifest.project}/${manifest.environment}. No deployment was created.\n`);
+    return;
+  }
+  const command = parseDevCommand(getFlag(args, "command-json"));
+  const service = selectConfigService(project, getFlag(args, "service"));
+  const projectRoot = dirname(file);
+  const requestedCwd = getFlag(args, "cwd") ?? ".";
+  const childCwd = resolve(projectRoot, requestedCwd);
+  if (childCwd !== projectRoot && !childCwd.startsWith(projectRoot + "/")) throw new Error("--cwd must remain inside the configuration directory");
+  const environment = localDevelopmentEnvironment(project, service);
+  const executable = command[0];
+  if (!executable) throw new Error("Local development command needs an executable");
+  process.stdout.write(`Running ${executable} locally for ${manifest.project}/${manifest.environment}. No Control Plane request will be made.\n`);
+  // The node declarations intersect the `stdio: "inherit"` overloads on
+  // newer TypeScript versions; retain the common ChildProcess event surface.
+  const child = spawn(executable, command.slice(1), { cwd: childCwd, env: { ...process.env, ...environment }, stdio: "inherit" }) as import("node:child_process").ChildProcess;
+  const code = await new Promise<number | null>((done, reject) => { child.once("error", reject); child.once("exit", done); });
+  if (code !== 0) throw new Error(`Local development command exited with ${code ?? "signal"}`);
+}
+
+function parseDevCommand(raw: string | undefined): string[] {
+  if (!raw) throw new Error("knotplane dev --run requires --command-json '[\"program\",\"arg\"]'");
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new Error("--command-json must be a JSON argv array"); }
+  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 64 || parsed.some((value) => typeof value !== "string" || !value || value.length > 1024 || value.includes("\0") || value.includes("\n") || value.includes("\r"))) throw new Error("--command-json must be a safe argv array");
+  return parsed as string[];
+}
+
+function localDevelopmentEnvironment(project: ProjectDefinition, service: ProjectDefinition["services"][string]): Record<string, string> {
+  const resources = project.resources ?? {};
+  const manifest: Record<string, string> = {};
+  const values: Record<string, string> = {};
+  for (const [alias, logicalName] of Object.entries(service.bindings ?? {})) {
+    if (typeof logicalName !== "string") continue;
+    const resource = resources[logicalName];
+    if (!resource) throw new Error(`Binding ${alias} does not resolve to a resource`);
+    manifest[alias] = resource.type;
+    const database = resource.name ?? defaultResourceName(logicalName);
+    if (resource.type === "postgresql") values[alias] = `postgresql://knotplane:local@127.0.0.1:5432/${database}`;
+    else if (resource.type === "valkey") values[alias] = "redis://127.0.0.1:6379/0";
+    else if (resource.type === "mysql" || resource.type === "mariadb") values[alias] = `mysql://knotplane:local@127.0.0.1:3306/${database}`;
+    else throw new Error(`Local development has no mock URL for resource type ${resource.type}`);
+  }
+  return { KNOTPLANE_DEV: "1", KNOTPLANE_BINDINGS: JSON.stringify(manifest), KNOTPLANE_DEV_BINDINGS: JSON.stringify(manifest), ...values };
+}
+
+function linkPath(cwd = process.cwd()): string { return resolve(cwd, ".knotplane", "link.json"); }
+
+async function commandLink(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["project", "environment", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown link option: --${flag}`);
+  if (args.positionals.length > 0) throw new Error("Usage: knotplane link --project <name-or-id> --environment <name-or-id> [--url URL]");
+  const projectSelector = getFlag(args, "project");
+  const environmentSelector = getFlag(args, "environment");
+  if (!projectSelector || !environmentSelector) throw new Error("knotplane link requires --project and --environment");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const project = selectProject(state, projectSelector);
+  const environment = selectEnvironment(state, environmentSelector, project.id);
+  const file: LinkFile = { version: 1, controlUrl: controlUrl(args), projectId: project.id, environmentId: environment.id, project: project.name, environment: environment.name };
+  const path = linkPath();
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, JSON.stringify(file, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  await chmod(path, 0o600);
+  process.stdout.write(`Linked ${project.name}/${environment.name}.\n`);
+}
+
+async function loadLink(cwd = process.cwd()): Promise<LinkFile> {
+  let value: unknown;
+  try { value = JSON.parse(await readFile(linkPath(cwd), "utf8")); } catch { throw new Error("No Knotplane link found. Run knotplane link first."); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Knotplane link file is invalid");
+  const link = value as Partial<LinkFile>;
+  if (link.version !== 1 || typeof link.controlUrl !== "string" || typeof link.projectId !== "string" || typeof link.environmentId !== "string" || typeof link.project !== "string" || typeof link.environment !== "string") throw new Error("Knotplane link file is invalid");
+  return link as LinkFile;
+}
+
+async function commandEnvironment(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0];
+  if (action !== "pull" && action !== "push") throw new Error("Usage: knotplane env <pull|push> [snapshot.json] --project <name-or-id> --environment <name-or-id>");
+  if (action === "pull") { await commandEnvironmentPull(args); return; }
+  await commandEnvironmentPush(args);
+}
+
+/** Only variable names and opaque scope metadata may leave Control. */
+export function redactEnvironmentSnapshot(project: string, environment: string, variables: { project: readonly string[]; environment: readonly string[] }): EnvironmentSnapshot {
+  const safeNames = (names: readonly string[]) => [...new Set(names)].sort().filter((name) => variableNamePattern.test(name));
+  return Object.freeze({ format: "knotplane.environment/v1", project, environment, exportedAt: new Date().toISOString(), variables: { project: safeNames(variables.project), environment: safeNames(variables.environment) } });
+}
+
+async function commandEnvironmentPull(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["project", "environment", "out", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown env pull option: --${flag}`);
+  if (args.positionals.length !== 1) throw new Error("Usage: knotplane env pull --project <name-or-id> --environment <name-or-id> [--out .knotplane/environment.json]");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const projectSelector = getFlag(args, "project");
+  const environmentSelector = getFlag(args, "environment");
+  const linked = !projectSelector && !environmentSelector ? await loadLink() : null;
+  if (Boolean(projectSelector) !== Boolean(environmentSelector)) throw new Error("Pass both --project and --environment, or use knotplane link");
+  const project = linked ? selectProject(state, linked.projectId) : selectProject(state, projectSelector as string);
+  const environment = linked ? selectEnvironment(state, linked.environmentId, project.id) : selectEnvironment(state, environmentSelector as string, project.id);
+  const [projectVariables, environmentVariables] = await Promise.all([client.sharedVariables("projects", project.id), client.sharedVariables("environments", environment.id)]);
+  const snapshot = redactEnvironmentSnapshot(project.name, environment.name, { project: projectVariables.names, environment: environmentVariables.names });
+  const output = resolve(process.cwd(), getFlag(args, "out") ?? ".knotplane/environment.json");
+  await mkdir(dirname(output), { recursive: true, mode: 0o700 });
+  await writeFile(output, JSON.stringify(snapshot, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  await chmod(output, 0o600);
+  process.stdout.write(`Exported variable names only to ${output}. Secret values were not read or written.\n`);
+}
+
+async function commandEnvironmentPush(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["project", "environment", "set", "unset", "value-stdin", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown env push option: --${flag}`);
+  const input = args.positionals[1];
+  if (!input || args.positionals.length !== 2) throw new Error("Usage: knotplane env push <snapshot.json> --project <name-or-id> --environment <name-or-id> (--set NAME --value-stdin | --unset NAME)");
+  const set = getFlag(args, "set"), unset = getFlag(args, "unset");
+  if (Boolean(set) === Boolean(unset) || (set !== undefined && !variableNamePattern.test(set)) || (unset !== undefined && !variableNamePattern.test(unset))) throw new Error("Use exactly one valid --set NAME or --unset NAME");
+  if (set !== undefined && !hasFlag(args, "value-stdin")) throw new Error("env push --set requires --value-stdin so values never enter argv or snapshots");
+  if (unset !== undefined && args.flags.has("value-stdin")) throw new Error("env push --unset does not accept --value-stdin");
+  const snapshot = JSON.parse(await readFile(resolve(process.cwd(), input), "utf8")) as Partial<EnvironmentSnapshot>;
+  if (!validEnvironmentSnapshot(snapshot)) throw new Error("Environment snapshot is invalid or contains forbidden values");
+  const client = await clientFor(args);
+  const state = await client.state();
+  const projectSelector = getFlag(args, "project"), environmentSelector = getFlag(args, "environment");
+  const linked = !projectSelector && !environmentSelector ? await loadLink() : null;
+  if (Boolean(projectSelector) !== Boolean(environmentSelector)) throw new Error("Pass both --project and --environment, or use knotplane link");
+  const project = linked ? selectProject(state, linked.projectId) : selectProject(state, projectSelector as string);
+  const environment = linked ? selectEnvironment(state, linked.environmentId, project.id) : selectEnvironment(state, environmentSelector as string, project.id);
+  if (snapshot.project !== project.name || snapshot.environment !== environment.name) throw new Error("Snapshot target does not match the selected Project and Environment");
+  const current = await client.sharedVariables("environments", environment.id);
+  const value = set === undefined ? undefined : await readVariableValueFromStdin();
+  const result = await client.updateSharedVariables("environments", environment.id, { version: current.version, ...(set === undefined ? {} : { set: { [set]: value as string } }), ...(unset === undefined ? {} : { unset: [unset] }) });
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
+
+function validEnvironmentSnapshot(value: Partial<EnvironmentSnapshot>): value is EnvironmentSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value as object).some((key) => !["format", "project", "environment", "exportedAt", "variables"].includes(key)) || value.format !== "knotplane.environment/v1" || typeof value.project !== "string" || typeof value.environment !== "string" || typeof value.exportedAt !== "string" || !value.variables || typeof value.variables !== "object" || Array.isArray(value.variables)) return false;
+  const variables = value.variables as Record<string, unknown>;
+  return Object.keys(variables).every((key) => key === "project" || key === "environment") && [variables.project, variables.environment].every((names) => Array.isArray(names) && names.every((name) => typeof name === "string" && variableNamePattern.test(name)));
+}
+
+function configurationKey(value: string): string {
+  const cleaned = value.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  return /^[A-Z]/.test(cleaned) ? cleaned : `RESOURCE_${cleaned || "ITEM"}`;
+}
+
+/** Converts only non-secret, desired-state metadata into portable JSON IaC. */
+export function exportConfiguration(state: ProjectState, project: { id: string; name: string }, environment: Environment): ExportedConfiguration {
+  const resourceEntries = state.resources.filter((resource) => resource.environmentId === environment.id);
+  const resourceNames = new Map(resourceEntries.map((resource) => [resource.id, configurationKey(resource.name)]));
+  const serviceNames = new Map(state.services.filter((service) => service.environmentId === environment.id).map((service) => [service.id, service.name]));
+  const resources = Object.fromEntries(resourceEntries.map((resource) => [resourceNames.get(resource.id) as string, { type: resource.type, name: resource.name, ...(resource.pool === undefined ? {} : { pool: resource.pool }) }]));
+  const services = Object.fromEntries(state.services.filter((service) => service.environmentId === environment.id).map((service) => {
+    const raw = service as typeof service & { port?: number; domains?: string[]; git?: unknown; preDeploy?: string[]; command?: string[]; links?: Record<string, string>; volumes?: unknown };
+    const bindings: Record<string, string | { service: string }> = Object.fromEntries(Object.entries(raw.bindings ?? {}).map(([alias, id]) => [alias, resourceNames.get(id) ?? id]));
+    for (const [alias, id] of Object.entries(raw.links ?? {})) bindings[alias] = { service: serviceNames.get(id) ?? id };
+    const definition: Record<string, unknown> = { kind: raw.kind ?? "bot", ...(raw.image === undefined ? {} : { image: raw.image }), ...(raw.git === undefined ? {} : { git: raw.git }), ...(raw.port === undefined ? {} : { port: raw.port }), ...(raw.domains === undefined ? {} : { domains: raw.domains }), ...(Object.keys(bindings).length === 0 ? {} : { bindings }), ...(raw.rpc === undefined ? {} : { rpc: raw.rpc }), ...(raw.rpcBindings === undefined ? {} : { rpcBindings: raw.rpcBindings }), ...(raw.preDeploy === undefined ? {} : { preDeploy: raw.preDeploy }), ...(raw.command === undefined ? {} : { command: raw.command }), ...(raw.limits === undefined ? {} : { limits: raw.limits }), ...(raw.volumes === undefined ? {} : { volumes: raw.volumes }) };
+    return [service.name, definition];
+  }));
+  return { name: project.name, environment: environment.name, resources, services };
+}
+
+export function computeDrift(desired: ProjectDefinition, state: ProjectState, environment: Environment): Array<{ kind: "resource" | "service"; name: string; change: "missing" | "unexpected" | "different"; fields: string[] }> {
+  const changes: Array<{ kind: "resource" | "service"; name: string; change: "missing" | "unexpected" | "different"; fields: string[] }> = [];
+  const actualResources = new Map(state.resources.filter((item) => item.environmentId === environment.id).map((item) => [item.name, item]));
+  const desiredResources = new Map(Object.entries(desired.resources ?? {}).map(([key, value]) => [value.name ?? defaultResourceName(key), value]));
+  for (const [name, resource] of desiredResources) {
+    const actual = actualResources.get(name);
+    if (!actual) changes.push({ kind: "resource", name, change: "missing", fields: [] });
+    else if (actual.type !== resource.type) changes.push({ kind: "resource", name, change: "different", fields: ["type"] });
+  }
+  for (const name of actualResources.keys()) if (!desiredResources.has(name)) changes.push({ kind: "resource", name, change: "unexpected", fields: [] });
+  const actualServices = new Map(state.services.filter((item) => item.environmentId === environment.id).map((item) => [item.name, item]));
+  for (const [name, definition] of Object.entries(desired.services)) {
+    const actual = actualServices.get(name);
+    if (!actual) { changes.push({ kind: "service", name, change: "missing", fields: [] }); continue; }
+    const fields: string[] = [];
+    if ((actual.kind ?? "bot") !== (definition.kind ?? "bot")) fields.push("kind");
+    if (actual.image !== definition.image) fields.push("image");
+    if (JSON.stringify(actual.command ?? []) !== JSON.stringify(definition.command ?? [])) fields.push("command");
+    if (JSON.stringify(actual.limits ?? {}) !== JSON.stringify(definition.limits ?? {})) fields.push("limits");
+    if (JSON.stringify(actual.volumes ?? []) !== JSON.stringify(definition.volumes ?? [])) fields.push("volumes");
+    if (fields.length) changes.push({ kind: "service", name, change: "different", fields });
+  }
+  for (const name of actualServices.keys()) if (!Object.hasOwn(desired.services, name)) changes.push({ kind: "service", name, change: "unexpected", fields: [] });
+  return changes.sort((left, right) => `${left.kind}:${left.name}`.localeCompare(`${right.kind}:${right.name}`));
+}
+
+async function commandExport(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["project", "environment", "out", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown export option: --${flag}`);
+  if (args.positionals.length > 0) throw new Error("Usage: knotplane export --project <name-or-id> --environment <name-or-id> [--out knotplane.export.json]");
+  const client = await clientFor(args), state = await client.state();
+  const project = selectProject(state, getFlag(args, "project") ?? (await loadLink()).projectId);
+  const environment = selectEnvironment(state, getFlag(args, "environment") ?? (await loadLink()).environmentId, project.id);
+  const exported = exportConfiguration(state, project, environment);
+  const output = resolve(process.cwd(), getFlag(args, "out") ?? "knotplane.export.json");
+  await writeFile(output, JSON.stringify(exported, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  await chmod(output, 0o600);
+  process.stdout.write(`Exported non-secret configuration to ${output}.\n`);
+}
+
+/**
+ * Imports a declarative, non-secret configuration through the normal Change
+ * planner. It never reads shared-variable values and rejects service variable
+ * fields, so an export/import round trip cannot overwrite a target secret.
+ */
+async function commandImport(args: ParsedArgs): Promise<void> {
+  const allowed = new Set(["trust-ts", "apply", "url"]);
+  for (const flag of args.flags.keys()) if (!allowed.has(flag)) throw new Error(`Unknown import option: --${flag}`);
+  if (args.positionals.length !== 1) throw new Error("Usage: knotplane import <config.json|config.ts --trust-ts> [--apply] [--url URL]");
+  const config = await loadProject(args);
+  assertImportHasNoVariableValues(config);
+  const client = await clientFor(args), state = await client.state();
+  const project = selectProject(state, config.name);
+  const environment = selectEnvironment(state, config.environment ?? "production", project.id);
+  const change = await client.planChange(configChange(config, environment.id));
+  process.stdout.write(JSON.stringify(change, null, 2) + "\n");
+  if (!hasFlag(args, "apply")) {
+    process.stdout.write(`No changes applied. Re-run with --apply after reviewing ${change.id}.\n`);
+    return;
+  }
+  if (isProtected(environment)) {
+    process.stdout.write(`Protected environment import is staged as ${change.id}. Approve it with knotplane changes approve ${change.id}, then apply it.\n`);
+    return;
+  }
+  await client.actOnChange(change.id, "apply", change.specHash);
+  await waitForAppliedChange(client, change.id);
+  process.stdout.write(`Applied ${change.id}.\n`);
+}
+
+export function assertImportHasNoVariableValues(config: ProjectDefinition): void {
+  for (const [name, service] of Object.entries(config.services)) {
+    if (Object.keys(service.variables ?? {}).length > 0) throw new Error(`Import refuses service variable values for ${name}. Use knotplane variables set NAME --value-stdin after review.`);
+  }
+}
+
+async function commandDrift(args: ParsedArgs): Promise<void> {
+  const config = await loadProject(args);
+  const client = await clientFor(args), state = await client.state();
+  const project = selectProject(state, config.name);
+  const environment = selectEnvironment(state, config.environment ?? "production", project.id);
+  const drift = computeDrift(config, state, environment);
+  process.stdout.write(JSON.stringify({ project: project.name, environment: environment.name, drift }, null, 2) + "\n");
+  if (drift.length) process.exitCode = 2;
+}
+
 async function commandLogin(args: ParsedArgs): Promise<void> {
   const password = hasFlag(args, "password-stdin") ? await readPasswordFromStdin() : process.env.KNOTPLANE_PASSWORD;
   if (!password) throw new Error("Set KNOTPLANE_PASSWORD or pass --password-stdin for non-interactive login");
@@ -173,6 +489,88 @@ async function commandLogout(args: ParsedArgs): Promise<void> {
   const client = await clientFor(args);
   await client.logout();
   process.stdout.write("Logged out.\n");
+}
+
+/** Team passwords flow only through standard input; invitations print their
+ * one-time token once so callers can deliver it through a secure channel. */
+async function commandTeam(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0];
+  const client = await clientFor(args);
+  if (action === "list") {
+    if (args.positionals.length !== 1) throw new Error("Usage: knotplane team list [--url URL]");
+    process.stdout.write(JSON.stringify(await client.team(), null, 2) + "\n");
+    return;
+  }
+  if (action === "login") {
+    const email = getFlag(args, "email");
+    if (args.positionals.length !== 1 || !email || !hasFlag(args, "password-stdin")) throw new Error("Usage: knotplane team login --email user@example.com --password-stdin [--url URL]");
+    await client.loginTeam(email, await readPasswordFromStdin());
+    process.stdout.write("Logged in with scoped team access.\n");
+    return;
+  }
+  if (action === "redeem") {
+    if (args.positionals.length !== 1 || !hasFlag(args, "token-stdin") || args.flags.has("password-stdin") || getFlag(args, "display-name") !== undefined) throw new Error("Usage: knotplane team redeem --token-stdin [--url URL] (stdin JSON: token, password, optional displayName)");
+    const redemption = await readTeamRedemptionFromStdin();
+    await client.redeemTeamInvitation(redemption.token, redemption.password, redemption.displayName);
+    process.stdout.write("Invitation redeemed. Scoped session stored with owner-only file permissions.\n");
+    return;
+  }
+  if (action === "invite") {
+    const email = getFlag(args, "email"), role = getFlag(args, "role");
+    const expires = getFlag(args, "expires-at");
+    const expiresAt = expires === undefined ? undefined : Number(expires);
+    if (args.positionals.length !== 1 || !email || (role !== "admin" && role !== "developer" && role !== "viewer") || (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()))) throw new Error("Usage: knotplane team invite --email user@example.com --role admin|developer|viewer [--project-id id] [--environment-id id] [--expires-at epoch-ms] [--url URL]");
+    const result = await client.inviteTeamMember({ email, role, ...(getFlag(args, "project-id") === undefined ? {} : { projectId: getFlag(args, "project-id") }), ...(getFlag(args, "environment-id") === undefined ? {} : { environmentId: getFlag(args, "environment-id") }), ...(expiresAt === undefined ? {} : { expiresAt }) });
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return;
+  }
+  if (action === "revoke" || action === "remove") {
+    const id = args.positionals[1];
+    if (!id || args.positionals.length !== 2) throw new Error(`Usage: knotplane team ${action} <id> [--url URL]`);
+    if (action === "revoke") await client.deleteTeamInvitation(id);
+    else {
+      const projectId = getRequiredFlag(args, "project-id"), environmentId = getFlag(args, "environment-id");
+      await client.deleteTeamMember(id, { projectId, ...(environmentId === undefined ? {} : { environmentId }) });
+    }
+    process.stdout.write(`${action === "revoke" ? "Invitation revoked" : "Member removed"}.\n`);
+    return;
+  }
+  throw new Error("Usage: knotplane team <list|login|redeem|invite|revoke|remove> ...");
+}
+
+export async function readTeamRedemptionFromStdin(): Promise<{ token: string; password: string; displayName?: string }> {
+  const raw = await readPasswordFromStdin();
+  return parseTeamRedemptionInput(raw);
+}
+
+/** Parses the single stdin document used by `team redeem`; tokens/passwords
+ * never appear in arguments, diagnostics, generated files, or stdout. */
+export function parseTeamRedemptionInput(raw: string): { token: string; password: string; displayName?: string } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new Error("Invitation redemption input must be a JSON object"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invitation redemption input must be a JSON object");
+  const value = parsed as Record<string, unknown>;
+  if (Object.keys(value).some((key) => key !== "token" && key !== "password" && key !== "displayName") || typeof value.token !== "string" || !value.token || value.token.length > 1024 || typeof value.password !== "string" || value.password.length < 12 || value.password.length > 1024 || (value.displayName !== undefined && (typeof value.displayName !== "string" || value.displayName.length > 120))) throw new Error("Invitation redemption input is invalid");
+  return { token: value.token, password: value.password, ...(value.displayName === undefined ? {} : { displayName: value.displayName }) };
+}
+
+async function commandObservability(args: ParsedArgs): Promise<void> {
+  const client = await clientFor(args);
+  if (args.command === "metrics") {
+    if (args.positionals.length) throw new Error("Usage: knotplane metrics [--url URL]");
+    process.stdout.write(await client.metrics());
+    return;
+  }
+  if (args.command === "audit") {
+    if (args.positionals.length) throw new Error("Usage: knotplane audit [--url URL]");
+    const limit = getFlag(args, "limit");
+    const parsed = limit === undefined ? undefined : Number(limit);
+    if (parsed !== undefined && (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000)) throw new Error("--limit must be an integer from 1 to 1000");
+    process.stdout.write(JSON.stringify(await client.audit(parsed), null, 2) + "\n");
+    return;
+  }
+  if (args.positionals[0] !== "export" || args.positionals.length !== 1 || getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined || hasFlag(args, "stdin")) throw new Error("Usage: knotplane otlp export [--url URL]");
+  process.stdout.write(JSON.stringify(await client.exportOtlpMetrics(), null, 2) + "\n");
 }
 
 async function commandState(args: ParsedArgs): Promise<void> {
@@ -291,6 +689,50 @@ async function commandRestart(args: ParsedArgs): Promise<void> {
   await client.actOnChange(change.id, "apply", change.specHash);
   await waitForAppliedChange(client, change.id);
   process.stdout.write(`Restarted ${name}\n`);
+}
+
+function commandArgv(raw: string | undefined, label: string): string[] {
+  if (!raw) throw new Error(`${label} requires --command-json '["program","arg"]'`);
+  let command: unknown;
+  try { command = JSON.parse(raw); } catch { throw new Error(`${label} --command-json must be a JSON argv array`); }
+  if (!Array.isArray(command) || command.length < 1 || command.length > 64 || command.some((value) => typeof value !== "string" || !value || value.length > 1_024 || value.includes("\0") || value.includes("\n") || value.includes("\r"))) throw new Error(`${label} --command-json must be a safe argv array`);
+  return command as string[];
+}
+
+/** Owner-only bounded service console. It deliberately accepts argv JSON, never a shell string. */
+async function commandServiceConsole(args: ParsedArgs): Promise<void> {
+  const name = args.positionals[0];
+  if (!name || args.positionals.length !== 1) throw new Error("Usage: knotplane console <service> --command-json '[\"program\",\"arg\"]' [--project name] [--environment name] [--url URL]");
+  const client = await clientFor(args);
+  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+  const result = await client.serviceConsole(service.id, commandArgv(getFlag(args, "command-json"), "knotplane console"));
+  process.stdout.write(result.output);
+  if (!result.output.endsWith("\n")) process.stdout.write("\n");
+  if (result.truncated) process.stderr.write("knotplane: console output was truncated by the service limit\n");
+  if (result.exitCode !== 0) process.exitCode = result.exitCode;
+}
+
+/** Opens the explicitly granted local tunnel. The token is sent directly to
+ * loopback and never printed, persisted, or placed in an environment variable. */
+async function commandServiceTunnel(args: ParsedArgs): Promise<void> {
+  const name = args.positionals[0];
+  if (!name || args.positionals.length !== 1) throw new Error("Usage: knotplane tunnel <service> [--port service-port] [--ttl-ms milliseconds] [--project name] [--environment name] [--url URL]");
+  const port = getFlag(args, "port"), ttlMs = getFlag(args, "ttl-ms");
+  const requestedPort = port === undefined ? undefined : Number(port), requestedTtl = ttlMs === undefined ? undefined : Number(ttlMs);
+  if ((requestedPort !== undefined && (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 65_535)) || (requestedTtl !== undefined && (!Number.isInteger(requestedTtl) || requestedTtl < 1_000 || requestedTtl > 3_600_000))) throw new Error("Tunnel port or ttl is invalid");
+  const client = await clientFor(args);
+  const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+  if ((service.kind ?? "bot") !== "web" && (service.kind ?? "bot") !== "bot") throw new Error("Only web and bot services can open a tunnel");
+  if (service.state !== "running") throw new Error("Only running services can open a tunnel");
+  const grant = await client.createServiceTunnel(service.id, { ...(requestedPort === undefined ? {} : { port: requestedPort }), ...(requestedTtl === undefined ? {} : { ttlMs: requestedTtl }) });
+  if (grant.host !== "127.0.0.1" || grant.protocol !== "knotplane-tunnel/1" || !Number.isInteger(grant.port) || grant.port < 1 || grant.port > 65_535) throw new Error("Control Plane returned an unsafe tunnel grant");
+  process.stderr.write(`Opening local tunnel to ${service.name}:${grant.servicePort}. Press Ctrl+C to close.\n`);
+  const socket = createConnection({ host: grant.host, port: grant.port });
+  await new Promise<void>((resolve_, reject) => { socket.once("connect", resolve_); socket.once("error", reject); });
+  socket.write(`Knotplane-Tunnel/1 ${grant.token}\n`);
+  process.stdin.pipe(socket);
+  socket.pipe(process.stdout);
+  await new Promise<void>((resolve_, reject) => { socket.once("close", resolve_); socket.once("error", reject); });
 }
 
 async function commandBackup(args: ParsedArgs): Promise<void> {
@@ -606,10 +1048,41 @@ const platformDomains = new Set<PlatformDomain>([
   "groups", "grants", "databases", "documents", "buckets", "sites", "snapshots",
   "queues", "cron", "mail", "actors", "workflows", "templates", "policies", "pitr",
   "alerts", "workers", "sessions", "functions", "usage", "bindings", "app-tools", "scale", "plugins", "mcp",
+  "s3", "access", "rate-limits", "http-cache", "streams", "pipelines", "analytics", "secrets", "flags", "ai-gateway", "vectors", "images", "browser",
 ]);
 
 async function commandPlatformAlias(args: ParsedArgs, domain: PlatformDomain): Promise<void> {
   await commandPlatformRequest(args, domain, args.positionals[0] ?? "list", args.positionals.slice(1));
+}
+
+/** Secret plaintext is accepted only through standard input and never echoed.
+ * List/revoke remain ordinary metadata-only Platform calls. */
+async function commandSecrets(args: ParsedArgs): Promise<void> {
+  const action = args.positionals[0];
+  if (action !== "create" && action !== "rotate") {
+    await commandPlatformAlias(args, "secrets");
+    return;
+  }
+  if (args.positionals.length !== 1 || !hasFlag(args, "value-stdin") || getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined || hasFlag(args, "stdin")) throw new Error(`Usage: knotplane secrets ${action} --environment <name-or-id> --group GROUP_ID ${action === "create" ? "--name NAME --service-id SERVICE_ID" : "--secret-id SECRET_ID"} --value-stdin [--expires-in-seconds 3600]`);
+  const selector = getFlag(args, "environment"), groupId = getFlag(args, "group");
+  if (!selector || !groupId) throw new Error("--environment and --group are required for secrets");
+  const expires = getFlag(args, "expires-in-seconds"), expiresInSeconds = expires === undefined ? undefined : Number(expires);
+  if (expiresInSeconds !== undefined && (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 60)) throw new Error("--expires-in-seconds must be an integer of at least 60");
+  const value = await readVariableValueFromStdin();
+  if (!value) throw new Error("Secret value cannot be empty");
+  const client = await clientFor(args), environment = selectEnvironment(await client.state(), selector, getFlag(args, "project"));
+  const input: PlatformRequest = action === "create"
+    ? { environmentId: environment.id, groupId, name: getRequiredFlag(args, "name"), serviceId: getRequiredFlag(args, "service-id"), value, ...(expiresInSeconds === undefined ? {} : { expiresInSeconds }) }
+    : { environmentId: environment.id, groupId, secretId: getRequiredFlag(args, "secret-id"), value, ...(expiresInSeconds === undefined ? {} : { expiresInSeconds }) };
+  const result = await client.platform("secrets", action, input);
+  if (isPlatformApprovalRequired(result)) process.stdout.write(JSON.stringify({ approvalRequired: true, domain: "secrets", action, environmentId: environment.id, groupId, approval: result.approval }, null, 2) + "\n");
+  else process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
+
+function getRequiredFlag(args: ParsedArgs, name: string): string {
+  const value = getFlag(args, name);
+  if (!value) throw new Error(`--${name} is required`);
+  return value;
 }
 
 async function commandRecovery(args: ParsedArgs): Promise<void> {
@@ -628,6 +1101,9 @@ async function commandPlatform(args: ParsedArgs): Promise<void> {
 async function commandPlatformRequest(args: ParsedArgs, domain: PlatformDomain, action: string, ignored: string[]): Promise<void> {
   if (ignored.length > 0) throw new Error("Platform request values must be passed with --data, --file, or --stdin");
   if (!/^[a-z][A-Za-z0-9_-]{0,62}$/.test(action)) throw new Error("Platform action is invalid");
+  if ((domain === "ai-gateway" && action === "configure") || (domain === "s3" && (action === "create" || action === "update"))) {
+    if (!hasFlag(args, "stdin") || getFlag(args, "data") !== undefined || getFlag(args, "file") !== undefined) throw new Error(`${domain}.${action} may include provider credentials; pass its JSON only with --stdin`);
+  }
   const environmentSelector = getFlag(args, "environment");
   if (!environmentSelector) throw new Error("--environment is required for platform operations");
   const client = await clientFor(args);
@@ -886,11 +1362,11 @@ function serviceDeployment(definition: ProjectDefinition["services"][string], re
   const bindings = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, resourceName]) => [alias, resourceIds.get(resourceName) ?? fail(`Unknown resource ${resourceName}`)]));
   const links = Object.fromEntries(Object.entries(definition.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service]));
   const variables = definition.variables === undefined ? undefined : Object.fromEntries(Object.entries(definition.variables).map(([name, value]) => [name, resolveEnvironmentReference(value)]));
-  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), ...(definition.preDeploy === undefined ? {} : { preDeploy: definition.preDeploy }), bindings, links, ...(definition.rpc === undefined ? {} : { rpc: definition.rpc }), ...(definition.rpcBindings === undefined ? {} : { rpcBindings: definition.rpcBindings }), limits: definition.limits };
+  return { image: definition.image, git: definition.git, kind: definition.kind, port: definition.port, domains: definition.domains, ...(variables === undefined ? {} : { variables }), ...(definition.preDeploy === undefined ? {} : { preDeploy: definition.preDeploy }), ...(definition.command === undefined ? {} : { command: definition.command }), bindings, links, ...(definition.rpc === undefined ? {} : { rpc: definition.rpc }), ...(definition.rpcBindings === undefined ? {} : { rpcBindings: definition.rpcBindings }), limits: definition.limits, volumes: definition.volumes };
 }
 
 function configChange(config: ProjectDefinition, environmentId: string): ChangeRequest {
-  const resources = Object.entries(config.resources ?? {}).map(([logicalName, resource]) => ({ name: resource.name ?? defaultResourceName(logicalName), type: resource.type }));
+  const resources = Object.entries(config.resources ?? {}).map(([logicalName, resource]) => ({ name: resource.name ?? defaultResourceName(logicalName), type: resource.type, ...(resource.pool === undefined ? {} : { pool: resource.pool }) }));
   const resourceNames = new Map(Object.entries(config.resources ?? {}).map(([logicalName, resource]) => [logicalName, resource.name ?? defaultResourceName(logicalName)]));
   const services = orderedServiceEntries(config).map(([name, service]) => ({
     name,
@@ -901,11 +1377,13 @@ function configChange(config: ProjectDefinition, environmentId: string): ChangeR
     domains: service.domains,
     ...(service.variables === undefined ? {} : { variables: Object.fromEntries(Object.entries(service.variables).map(([key, value]) => [key, resolveEnvironmentReference(value)])) }),
     ...(service.preDeploy === undefined ? {} : { preDeploy: service.preDeploy }),
+    ...(service.command === undefined ? {} : { command: service.command }),
     bindings: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([alias, logicalName]) => [alias, resourceNames.get(logicalName) ?? fail(`Unknown resource ${logicalName}`)])),
     links: Object.fromEntries(Object.entries(service.bindings ?? {}).filter((entry): entry is [string, { service: string }] => typeof entry[1] === "object" && entry[1] !== null && "service" in entry[1]).map(([alias, link]) => [alias, link.service])),
     ...(service.rpc === undefined ? {} : { rpc: service.rpc }),
     ...(service.rpcBindings === undefined ? {} : { rpcBindings: service.rpcBindings }),
-    limits: service.limits
+    limits: service.limits,
+    volumes: service.volumes
   }));
   return { environmentId, resources, services };
 }
@@ -1095,8 +1573,18 @@ function printHelp(): void {
   process.stdout.write([
     "Knotplane CLI", "", "Commands",
     "  init [--file knotplane.config.json]",
+    "  dev [--file knotplane.config.json] [--url http://127.0.0.1:4310/api/v1] [--remote] [--run --command-json '[\"npm\",\"run\",\"dev\"]']",
+    "  link --project <name-or-id> --environment <name-or-id> [--url URL]",
+    "  env pull --project <name-or-id> --environment <name-or-id> [--out .knotplane/environment.json]",
+    "  env push <snapshot.json> --project <name-or-id> --environment <name-or-id> (--set NAME --value-stdin | --unset NAME)",
+    "  export --project <name-or-id> --environment <name-or-id> [--out knotplane.export.json]",
+    "  import <config.json|config.ts --trust-ts> [--apply] [--url URL]",
+    "  drift [config.json|config.ts --trust-ts] [--url URL]",
     "  login [--url URL] [--password-stdin]",
     "  logout [--url URL]",
+    "  team <list|login|redeem|invite|revoke|remove> ... [--url URL] (redeem uses --token-stdin JSON)",
+    "  metrics [--url URL] | audit [--limit 100] [--url URL]",
+    "  otlp export [--url URL]",
     "  state [--url URL]",
     "  plan [config.json|config.ts --trust-ts] [--url URL]",
     "  deploy [config.json|config.ts --trust-ts] [--url URL]",
@@ -1116,12 +1604,16 @@ function printHelp(): void {
     "  logs <service-name> [--project name-or-id] [--environment name-or-id] [--tail 100] [--url URL]",
     "  rollback <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]",
     "  restart <service-name> [--project name-or-id] [--environment name-or-id] [--url URL]",
+    "  console <service-name> --command-json '[\"program\",\"arg\"]' [--project name-or-id] [--environment name-or-id] [--url URL]",
+    "  tunnel <service-name> [--port service-port] [--ttl-ms milliseconds] [--project name-or-id] [--environment name-or-id] [--url URL]",
     "  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
     "  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
     "  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]",
     "  platform <domain> <action> --environment <name-or-id> [--group ID] [--data JSON|--file input.json|--stdin]",
     "  rpc <plan|usage> <service-name> --environment <name-or-id> [--project name-or-id] [--data JSON]",
     "  group | grant | queue | cron | mail | template | database | document | bucket | site | snapshot | worker | session | function | workflow | actor | scale | tool | app-tool <action> --environment <name-or-id>",
+    "  s3 | access | rate-limits | http-cache | streams | pipelines | analytics | flags | ai | vectors | images | browser <action> --environment <name-or-id> --group GROUP_ID",
+    "  secrets <create|rotate|revoke|list> --environment <name-or-id> --group GROUP_ID (create/rotate require --value-stdin)",
     "  sandbox --environment <name-or-id> --data '{\"sessionId\":\"SESSION_ID\",\"command\":[\"npm\",\"run\",\"build\"],\"artifacts\":[\"dist/index.html\"]}'",
     "  session preview --environment <name-or-id> --data '{\"sessionId\":\"SESSION_ID\",\"paths\":[\"dist/index.html\"]}'",
     "  recovery <policies|pitr|alerts> <action> --environment <name-or-id>",

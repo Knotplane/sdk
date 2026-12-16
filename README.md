@@ -9,6 +9,7 @@
 - `@knotplane/sdk` は Binding の検証、PostgreSQL と Valkey の接続、Control Plane API Client
 - `@knotplane/rpc` は宣言済みService RPCのProvider、型付きClient、routing helper
 - `@knotplane/drizzle/postgres` は Knotplane の PostgreSQL URL から Drizzle を生成する薄い Adapter
+- `@knotplane/drizzle/mysql` と `@knotplane/drizzle/sqlite` は、アプリが所有する `mysql2` / `better-sqlite3` をオンデマンドで使う Adapter
 - `@knotplane/cli` は設定の適用、ログ、ロールバック、型付き Binding ファイルの生成
 
 ## 開発
@@ -46,7 +47,19 @@ CLIを実行する前にも `npm run build` を実行します。`knotplane` の
 }
 ```
 
-`image` と `git` はサービスごとに一方を指定します。`web` は `port` を必須とし、`bot` は公開ポートを持ちません。Binding の左側はアプリ内の環境変数名、右側はこの設定の Resource 名です。
+`image` と `git` はサービスごとに一方を指定します。`web` は `port` を必須とし、`bot` は公開ポートを持ちません。`job` は `command` のargvを必須とし、port、domain、RPC、service link、`preDeploy`は指定できません。Binding の左側はアプリ内の環境変数名、右側はこの設定の Resource 名です。
+
+PostgreSQL、Valkeyに加え、managed `mysql` と `mariadb` をResourceとして指定できます。PostgreSQLだけは作成時にPgBouncerを明示opt-inできます。poolの有無は既存Resourceで変更できません。
+
+```json
+"resources": {
+  "DB": { "type": "postgresql", "pool": "pgbouncer" },
+  "MYSQL": { "type": "mysql" }
+},
+"services": {
+  "nightly": { "kind": "job", "image": "jobs:local", "command": ["node", "nightly.mjs"] }
+}
+```
 
 デプロイ前に1つだけargv形式のコマンドを実行する場合は、`preDeploy` を使えます。シェル文字列ではないため、`&&` や展開は行われません。
 
@@ -85,6 +98,43 @@ npm run knotplane -- backups --project sample --environment production
 npm run knotplane -- restore <backup-id> --environment recovery-2026-12
 ```
 
+## Local development, links, and portable configuration
+
+`dev` validates a local configuration and writes a local-only manifest. Its
+default Control URL is loopback. Passing any remote Control URL requires the
+explicit `--remote` acknowledgement and still creates no deployment.
+
+```sh
+npm run knotplane -- dev --file knotplane.config.json
+npm run knotplane -- dev --run --service api --command-json '["npm","run","dev"]'
+npm run knotplane -- link --project sample --environment development
+npm run knotplane -- env pull --project sample --environment development
+npm run knotplane -- export --project sample --environment development --out knotplane.export.json
+npm run knotplane -- drift knotplane.config.json
+```
+
+`env pull` exports variable names and opaque scope information only. It never
+reads or writes values. `env push` accepts a saved name-only snapshot only to
+prove its target, then requires a single value from standard input for an
+explicit `--set NAME`, or an explicit `--unset NAME`.
+
+```sh
+printf '%s' "$API_TOKEN" | npm run knotplane -- env push .knotplane/environment.json \
+  --project sample --environment development --set API_TOKEN --value-stdin
+```
+
+The exported IaC JSON contains deployment metadata, resource names, bindings,
+and limits. It omits variables, secrets, session cookies, capabilities, and
+runtime credentials. `import` validates that such JSON has no service-variable
+values, creates an ordinary Change plan, and applies it only with explicit
+`--apply`; a protected Environment remains staged. `drift` compares this
+desired configuration with the selected Control Environment without applying a
+Change.
+
+`dev --run` starts only the explicit JSON argv locally. It passes synthetic
+loopback URLs for declared PostgreSQL, Valkey, MySQL, and MariaDB bindings in
+`KNOTPLANE_BINDINGS`; it does not read a Control session or deploy anything.
+
 ### 共有環境変数
 
 共有変数はプロジェクトの既定値、環境の上書き、サービス個別の値の順に解決されます。値は取得できず、一覧には名前だけが出ます。変更は次回デプロイから使われ、現在稼働中のrevisionやPreviewへは自動で入りません。
@@ -100,6 +150,36 @@ npm run knotplane -- variables unset API_TOKEN --environment staging
 ```
 
 Previewはプロジェクトや元環境の共有値を継承しません。Preview自身へ明示した値だけが次回デプロイで使われます。
+
+## Team, observability, and scoped operations
+
+Team sessions are server-scoped (`viewer`, `developer`, `admin`, or `owner`).
+Team passwords use stdin; invitation tokens are intentionally emitted once by
+an owner invite and must be delivered out of band.
+
+```bash
+printf '%s' "$PASSWORD" | npm run knotplane -- team login --email dev@example.com --password-stdin
+printf '%s' '{"token":"INVITATION_TOKEN","password":"new-password-at-least-12"}' | npm run knotplane -- team redeem --token-stdin
+npm run knotplane -- team invite --email dev@example.com --role developer
+npm run knotplane -- metrics
+npm run knotplane -- audit
+```
+
+Invitation tokens and redemption passwords are never accepted as argv values.
+`team redeem --token-stdin` receives a single JSON object on stdin containing
+`token`, `password`, and optional `displayName`. Removing a member always
+requires `--project-id`; add `--environment-id` to remove only that environment
+membership.
+
+Owner-only service diagnosis is intentionally explicit: `console` accepts JSON
+argv (never a shell string). `tunnel` first obtains a short-lived loopback
+grant, sends its token directly to the local Agent, and never prints or saves
+it.
+
+```bash
+npm run knotplane -- console api --command-json '["node","--version"]'
+npm run knotplane -- tunnel api --port 3000
+```
 
 ## Railway風の運用フロー
 
@@ -128,6 +208,56 @@ npm run knotplane -- queue create --environment production --group GROUP_ID \
 ```
 
 Capabilityはアプリ用の期限付きtokenです。ownerのセッションをアプリへ渡さず、許可済みの`domain.action`だけを呼び出します。SDKでは`ControlClient.capabilityClient(...)`を使います。tokenは発行時の一度だけ返るため、ログ、設定ファイル、ブラウザへ保存しないでください。
+
+## P2J〜P2N: typed Platform resources
+
+`platformResources()` はRoute policy、Event Stream、configuration、AI/Vector、S3、mediaを名前付きで公開します。すべてEnvironmentとGroupに固定され、protected Environmentでは既存どおりapprovalを返します。
+
+```ts
+const resources = client.platformResources({ environmentId, groupId });
+
+// consume はoffsetを動かさない。ack/replayだけがsubscriberのoffsetを変更する。
+await resources.streams.ack({ streamId, subscriberId, sequence: 42 });
+await resources.streams.replay({ streamId, subscriberId, fromSequence: 10 });
+
+// 同じ名前付きAI bindingのmodelを差し替え、同じGroup内のnamespaceを検索する。
+await resources.ai.setModel({ bindingId, model: "gpt-4.1-mini" });
+const matches = await resources.ai.vectors.query({
+  indexId, namespace: "tenant-a", values: [0.2, 0.8], topK: 8,
+});
+```
+
+Service内ではowner cookieを渡さず、`service:<uuid>` audienceと
+`secrets.read` / `flags.evaluate` だけを許可したCapabilityを使います。
+
+```ts
+const binding = client.capabilityClient(capability).serviceBindings();
+const enabled = await binding.flags.evaluate({ name: "new-checkout", subject: userId });
+const apiKey = await binding.secrets.read({ name: "UPSTREAM_API_KEY" });
+```
+
+`serviceBindings()` は `service:<uuid>` 以外のaudienceをネットワーク前に拒否します。Control Planeも同じbound service、active state、Groupを再検証します。
+
+CLIでは汎用の `platform` と短縮名のどちらでも操作できます。Secret値だけはargv・JSON file・ログに入れず、標準入力に限定します。AI provider/S3 provider credentialを含みうるconfigure/create/updateも、JSONは`--stdin`でのみ受け付けます。
+
+```bash
+printf '%s' "$UPSTREAM_API_KEY" | npm run knotplane -- secrets create \
+  --environment development --group GROUP_ID --name UPSTREAM_API_KEY \
+  --service-id SERVICE_ID --value-stdin
+
+npm run knotplane -- flags create --environment development --group GROUP_ID \
+  --data '{"name":"new-checkout","serviceId":"SERVICE_ID","rolloutPercent":10}'
+npm run knotplane -- streams ack --environment development --group GROUP_ID \
+  --data '{"streamId":"STREAM_ID","subscriberId":"SUBSCRIBER_ID","sequence":42}'
+npm run knotplane -- streams replay --environment development --group GROUP_ID \
+  --data '{"streamId":"STREAM_ID","subscriberId":"SUBSCRIBER_ID","fromSequence":10}'
+npm run knotplane -- ai setModel --environment development --group GROUP_ID \
+  --data '{"bindingId":"BINDING_ID","model":"gpt-4.1-mini"}'
+npm run knotplane -- vectors query --environment development --group GROUP_ID \
+  --data '{"indexId":"INDEX_ID","namespace":"tenant-a","values":[0.2,0.8],"topK":8}'
+```
+
+S3の`presign`は短命のobject URLだけを返します。images/browserは同じGroupのlocal S3 sourceを入力にし、browserのURLはControlのallowlist済みHTTPS originに限られます。media結果は別objectとして書かれ、同じsource versionと条件ではcached resultが返ります。
 
 ```ts
 const app = control.capabilityClient({ token, audience: "worker", environmentId, groupId });

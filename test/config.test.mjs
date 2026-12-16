@@ -20,6 +20,21 @@ test("configuration refuses unsafe deployment definitions", () => {
   assert.throws(() => validateProject({ name: "sample", resources: { DB: { type: "postgresql", name: "UPPER" } }, services: { api: { image: "api:local" } } }));
 });
 
+test("configuration supports managed MySQL-compatible bindings and bounded jobs", () => {
+  assert.doesNotThrow(() => validateProject({
+    name: "data-jobs",
+    resources: { MYSQL: { type: "mysql" }, MARIA: { type: "mariadb" } },
+    services: { maintenance: { kind: "job", image: "jobs:local", command: ["node", "cleanup.mjs"], bindings: { MYSQL: "MYSQL", MARIA: "MARIA" }, volumes: [{ name: "state", mountPath: "/var/lib/state" }] } },
+  }));
+  for (const service of [
+    { kind: "job", image: "jobs:local" },
+    { kind: "job", image: "jobs:local", command: [], port: 3000 },
+    { kind: "job", image: "jobs:local", command: ["node", "task.mjs"], preDeploy: ["node", "prepare.mjs"] },
+    { kind: "job", image: "jobs:local", command: ["node", "task.mjs"], rpc: { port: 3100, versions: { v1: { get: { input: [], output: "null" } } } } },
+    { kind: "job", image: "jobs:local", command: ["node", "task.mjs"], volumes: [{ name: "state", mountPath: "/var//lib" }] },
+  ]) assert.throws(() => validateProject({ name: "data-jobs", services: { maintenance: service } }));
+});
+
 test("configuration retains legacy service display names while links require a DNS-safe target", () => {
   assert.doesNotThrow(() => validateProject({
     name: "legacy",
@@ -91,6 +106,18 @@ test("configuration validates one pre-deploy argv without allowing shell-shaped 
     { ...base, services: { api: { ...base.services.api, preDeploy: ["node", "x".repeat(8192)] } } }
   ];
   for (const project of invalid) assert.throws(() => validateProject(project), /preDeploy/);
+});
+
+test("configuration accepts named persistent volumes and rejects unsafe or colliding mounts", () => {
+  const base = { name: "volumes", services: { api: { kind: "web", image: "api:local", port: 3000, volumes: [{ name: "uploads", mountPath: "/srv/uploads" }, { name: "read-cache", mountPath: "/srv/cache", readOnly: true }] } } };
+  assert.doesNotThrow(() => validateProject(base));
+  for (const volumes of [
+    [{ name: "UPPER", mountPath: "/srv/uploads" }],
+    [{ name: "uploads", mountPath: "relative" }],
+    [{ name: "uploads", mountPath: "/" }],
+    [{ name: "uploads", mountPath: "/srv/uploads" }, { name: "uploads", mountPath: "/srv/other" }],
+    [{ name: "uploads", mountPath: "/srv/uploads" }, { name: "other", mountPath: "/srv/uploads" }],
+  ]) assert.throws(() => validateProject({ ...base, services: { api: { ...base.services.api, volumes } } }), /volume/);
 });
 
 test("configuration validates service links while allowing an explicit private service cycle", () => {
@@ -257,6 +284,67 @@ test("logout accepts a successful empty response and clears the stored session",
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("ControlClient keeps team credentials session-only and calls owner observability routes", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const saved = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input)), path = url.pathname;
+    calls.push({ path, search: url.search, method: options.method, body: options.body, headers: new Headers(options.headers) });
+    if (path.endsWith("/team/login") || path.endsWith("/team/invitations/redeem")) return new Response(null, { headers: { "set-cookie": "kp_session=team-session; HttpOnly; Path=/" } });
+    if (path.endsWith("/team")) return Response.json({ members: [], invitations: [] });
+    if (path.endsWith("/team/invitations")) return Response.json({ invitation: { id: "invite", email: "dev@example.test", role: "developer" }, token: "invite-once" });
+    if (path.endsWith("/observability/metrics")) return new Response("knotplane_up 1\n", { headers: { "content-type": "text/plain" } });
+    if (path.endsWith("/observability/audit")) return Response.json({ events: [{ id: "audit", actor: "owner", action: "test", targetId: null, createdAt: 1 }] });
+    if (path.endsWith("/observability/metrics/export")) return Response.json({ exported: 3 });
+    return Response.json({ ok: true });
+  };
+  try {
+    const client = new ControlClient("https://control.test/api/v1", { async load() { return null; }, async save(value) { saved.push(value); } });
+    await client.loginTeam("dev@example.test", "password");
+    await client.redeemTeamInvitation("invite-once", "new-password", "Dev");
+    assert.deepEqual(await client.team(), { members: [], invitations: [] });
+    const invitation = await client.inviteTeamMember({ email: "dev@example.test", role: "developer" });
+    assert.equal(invitation.token, "invite-once");
+    await client.deleteTeamInvitation("invite");
+    await client.deleteTeamMember("member", { projectId: "project" });
+    await client.deleteTeamMember("member", { projectId: "project", environmentId: "environment" });
+    await assert.rejects(() => client.deleteTeamMember("member", { projectId: "" }), /project scope/);
+    assert.equal(await client.metrics(), "knotplane_up 1\n");
+    assert.deepEqual(await client.audit(10), { events: [{ id: "audit", actor: "owner", action: "test", targetId: null, createdAt: 1 }] });
+    await assert.rejects(() => client.audit(0), /Audit limit/);
+    assert.deepEqual(await client.exportOtlpMetrics(), { exported: 3 });
+    assert.deepEqual(saved, ["kp_session=team-session", "kp_session=team-session"]);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/team/login", "/api/v1/team/invitations/redeem", "/api/v1/team", "/api/v1/team/invitations", "/api/v1/team/invitations/invite", "/api/v1/team/members/member", "/api/v1/team/members/member", "/api/v1/observability/metrics", "/api/v1/observability/audit", "/api/v1/observability/metrics/export"]);
+    assert.equal(calls[8].search, "?limit=10");
+    assert.deepEqual(JSON.parse(calls[5].body), { projectId: "project" });
+    assert.deepEqual(JSON.parse(calls[6].body), { projectId: "project", environmentId: "environment" });
+    assert.equal(calls[3].headers.get("origin"), "https://control.test");
+    assert.equal(calls[7].headers.get("origin"), null);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("ControlClient uses bounded argv and short-lived grants for service diagnosis", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, body: options.body, headers: new Headers(options.headers) });
+    if (path.endsWith("/console")) return Response.json({ exitCode: 0, output: "v22\n", truncated: false });
+    return Response.json({ host: "127.0.0.1", port: 4322, token: "not-logged", expiresAt: 1, servicePort: 3000, protocol: "knotplane-tunnel/1" });
+  };
+  try {
+    const client = new ControlClient("https://control.test/api/v1");
+    assert.deepEqual(await client.serviceConsole("service", ["node", "--version"]), { exitCode: 0, output: "v22\n", truncated: false });
+    assert.equal((await client.createServiceTunnel("service", { port: 3000, ttlMs: 30_000 })).host, "127.0.0.1");
+    await assert.rejects(() => client.serviceConsole("service", ["node\nunsafe"]), /safe non-empty argv/);
+    await assert.rejects(() => client.createServiceTunnel("service", { port: 0 }), /options are invalid/);
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/services/service/console", "/api/v1/services/service/tunnel"]);
+    assert.deepEqual(JSON.parse(calls[0].body), { command: ["node", "--version"] });
+    assert.equal(calls[0].headers.get("origin"), "https://control.test");
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("ControlClient sends staged deployment, preview, and Git requests to the P1 API", async () => {
@@ -440,4 +528,40 @@ test("service updates preserve omitted preDeploy and forward an explicit empty a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("named P2J-N resources retain group scope, stream offsets, and service capability identity", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const body = JSON.parse(options.body);
+    calls.push({ path: new URL(String(url)).pathname, body, headers: new Headers(options.headers) });
+    if (body && body.name === "launch") return Response.json({ name: "launch", enabled: true, version: 2 });
+    if (body && body.name === "API_KEY") return Response.json({ name: "API_KEY", value: "only-service-sees-this", version: 3, expiresAt: 4 });
+    return Response.json({ ok: true, matches: [] });
+  };
+  try {
+    const client = new ControlClient("https://control.test/api/v1");
+    const scope = { environmentId: "environment", groupId: "group" };
+    const resources = client.platformResources(scope);
+    await resources.streams.ack({ streamId: "stream", subscriberId: "subscriber", sequence: 4 });
+    await resources.streams.replay({ streamId: "stream", subscriberId: "subscriber", fromSequence: 2 });
+    await resources.ai.setModel({ bindingId: "binding", model: "gpt-4.1-mini" });
+    await resources.ai.vectors.query({ indexId: "vectors", namespace: "tenant-a", values: [1, 0], topK: 3 });
+    await resources.s3.presign({ storeId: "store", operation: "put", key: "uploads/a.png" });
+    await resources.media.image({ storeId: "store", sourceKey: "source.png", format: "webp" });
+    const bound = client.capabilityClient({ token: "kp_cap_abcdefghijklmnopqrst", audience: "service:11111111-1111-4111-8111-111111111111", environmentId: "environment", groupId: "group" }).serviceBindings();
+    assert.equal((await bound.flags.evaluate({ name: "launch", subject: "user-1" })).enabled, true);
+    assert.equal((await bound.secrets.read({ name: "API_KEY" })).value, "only-service-sees-this");
+    assert.throws(() => client.capabilityClient({ token: "kp_cap_abcdefghijklmnopqrst", audience: "worker:reader", environmentId: "environment", groupId: "group" }).serviceBindings(), /service:<uuid>/);
+    assert.deepEqual(calls.map((call) => call.path), [
+      "/api/v1/platform/streams/ack", "/api/v1/platform/streams/replay", "/api/v1/platform/ai-gateway/setModel", "/api/v1/platform/vectors/query", "/api/v1/platform/s3/presign", "/api/v1/platform/images/transform", "/api/v1/platform/flags/evaluate", "/api/v1/platform/secrets/read",
+    ]);
+    assert.deepEqual(calls[0].body, { streamId: "stream", subscriberId: "subscriber", sequence: 4, environmentId: "environment", groupId: "group" });
+    assert.deepEqual(calls[1].body, { streamId: "stream", subscriberId: "subscriber", fromSequence: 2, environmentId: "environment", groupId: "group" });
+    assert.equal(calls[3].body.namespace, "tenant-a");
+    assert.equal(calls[6].headers.get("authorization")?.startsWith("Bearer kp_cap_"), true);
+    assert.equal(calls[6].body.audience, "service:11111111-1111-4111-8111-111111111111");
+    assert.equal(calls[6].headers.get("cookie"), null);
+  } finally { globalThis.fetch = originalFetch; }
 });
