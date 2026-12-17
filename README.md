@@ -382,6 +382,27 @@ await cache.set("ready", "true");
 await dbClient.execute("select 1");
 ```
 
+### Drizzle adapter verification
+
+`@knotplane/drizzle/postgres` uses the bundled `pg` client. MySQL/MariaDB and
+SQLite adapters load the application's `mysql2` and `better-sqlite3` peer
+dependencies only when they are used. The workspace verifies each adapter with
+real Drizzle migrations, committed transactions, rolled-back transactions, and
+reads. The check starts disposable loopback-only PostgreSQL, MySQL 8.4, and
+MariaDB 11.4 containers and creates a temporary SQLite file. It does not use a
+Knotplane Control Plane, a service binding, or an existing database.
+
+```sh
+KNOTPLANE_E2E_DRIZZLE=1 npm run test:e2e:drizzle
+```
+
+The test runs only with that explicit environment variable and removes only
+containers it created with a unique `knotplane-drizzle-e2e-`
+name. Application projects remain responsible for committing their own Drizzle
+migration files and calling Drizzle's migrator during deployment. The isolated
+MySQL 8 test enables `allowPublicKeyRetrieval` only on its loopback-only,
+ephemeral connection; production MySQL bindings should use TLS.
+
 `postgres()` と `valkey()` は URL ごとに接続を再利用します。プロセス終了時やテスト終了時には `dispose()` を呼びます。
 
 ## FrontendからBackendへつなぐ

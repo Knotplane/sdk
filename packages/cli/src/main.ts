@@ -58,6 +58,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     case "tunnel": await commandServiceTunnel(args); return;
     case "backup": await commandBackup(args); return;
     case "backups": await commandBackups(args); return;
+    case "volume-backups": await commandServiceVolumeBackups(args); return;
     case "restore": await commandRestore(args); return;
     case "changes": await commandChanges(args); return;
     case "sync": await commandSync(args); return;
@@ -766,6 +767,340 @@ async function commandBackups(args: ParsedArgs): Promise<void> {
     const target = job.kind === "restore" && job.targetEnvironmentName ? ` → ${job.targetEnvironmentName}` : "";
     process.stdout.write(`${job.id}  ${job.kind}  ${job.status}  ${job.resourceName}${target}  ${size}\n`);
   }
+}
+
+type ServiceVolumeBackupJob = {
+  id: string;
+  kind: string;
+  status: string;
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  volumeName: string;
+  backupId: string | null;
+  targetServiceId: string | null;
+  targetVolumeName: string | null;
+  bytes: number | null;
+  checksum: string | null;
+  error: string | null;
+  createdAt: number;
+  completedAt: number | null;
+};
+
+type ServiceVolumeBackupPolicy = {
+  id: string;
+  serviceId: string;
+  volumeName: string;
+  environmentId: string;
+  intervalMinutes: number;
+  retainCount: number;
+  nextAttemptAt: number | null;
+  lastSkipReason: string | null;
+  lastRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+const volumeBackupFlags = new Set([
+  "url",
+  "json",
+  "project",
+  "environment",
+  "volume",
+  "interval-minutes",
+  "retain",
+  "target-service",
+  "target-environment",
+  "confirm",
+]);
+
+function serviceVolumeBackupUsage(): never {
+  throw new Error("Usage: knotplane volume-backups <list|create|restore|verify|delete|policy> ... [--url URL]");
+}
+
+function assertVolumeBackupFlags(args: ParsedArgs): void {
+  for (const flag of args.flags.keys()) {
+    if (!volumeBackupFlags.has(flag)) throw new Error(`Unknown volume-backups option: --${flag}`);
+  }
+}
+
+function numericVolumeBackupFlag(args: ParsedArgs, name: string, minimum: number, maximum: number): number {
+  const value = getFlag(args, name);
+  const number = Number(value);
+  if (!value || !Number.isSafeInteger(number) || number < minimum || number > maximum) {
+    throw new Error(`--${name} must be an integer from ${minimum} to ${maximum}`);
+  }
+  return number;
+}
+
+function volumeNames(service: ProjectState["services"][number]): string[] {
+  return service.volumes
+    .map((volume) => volume.name)
+    .filter((name): name is string => typeof name === "string" && name.length > 0);
+}
+
+function writableVolumeNames(service: ProjectState["services"][number]): string[] {
+  return service.volumes
+    .filter((volume) => volume.readOnly !== true)
+    .map((volume) => volume.name)
+    .filter((name): name is string => typeof name === "string" && name.length > 0);
+}
+
+function requireStoppedSourceServiceVolume(
+  state: ProjectState,
+  service: ProjectState["services"][number],
+  volumeName: string,
+): void {
+  const environment = state.environments.find((item) => item.id === service.environmentId);
+  if (!environment) throw new Error("Service environment was not returned by Control Plane");
+  if (service.desired !== "stopped" || service.state !== "stopped") {
+    throw new Error("Source service must be fully stopped before this operation");
+  }
+  if (!volumeNames(service).includes(volumeName)) throw new Error(`Service does not declare volume: ${volumeName}`);
+}
+
+function requireRestoreTargetServiceVolume(
+  state: ProjectState,
+  service: ProjectState["services"][number],
+  volumeName: string,
+  source: { environmentId: string; projectId: string },
+): void {
+  const environment = state.environments.find((item) => item.id === service.environmentId);
+  if (!environment) throw new Error("Service environment was not returned by Control Plane");
+  if (environment.projectId !== source.projectId) throw new Error("Restore target must belong to the backup project");
+  if (source.environmentId === environment.id) {
+    throw new Error("Restore target must be in a different environment");
+  }
+  if (environment.protected || environment.closedAt || (environment.expiresAt !== undefined && environment.expiresAt !== null && environment.expiresAt <= Date.now())) {
+    throw new Error("Restore target must be in an active non-protected environment");
+  }
+  if (service.desired !== "stopped" || service.state !== "stopped") {
+    throw new Error("Restore target service must be fully stopped before this operation");
+  }
+  if (!writableVolumeNames(service).includes(volumeName)) throw new Error(`Restore target must declare a writable volume: ${volumeName}`);
+}
+
+function requireDeclaredServiceVolume(
+  service: ProjectState["services"][number],
+  volumeName: string,
+): void {
+  if (!volumeNames(service).includes(volumeName)) throw new Error(`Service does not declare volume: ${volumeName}`);
+}
+
+function volumeBackupRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Control Plane returned an invalid Service Volume backup response");
+  return value as Record<string, unknown>;
+}
+
+function requiredString(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value) throw new Error(`Control Plane returned an invalid Service Volume backup ${field}`);
+  return value;
+}
+
+function nullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function nullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function serviceVolumeBackupJob(value: unknown): ServiceVolumeBackupJob {
+  const item = volumeBackupRecord(value);
+  return {
+    id: requiredString(item.id, "id"),
+    kind: requiredString(item.kind, "kind"),
+    status: requiredString(item.status, "status"),
+    projectId: requiredString(item.projectId, "projectId"),
+    environmentId: requiredString(item.environmentId, "environmentId"),
+    serviceId: requiredString(item.serviceId, "serviceId"),
+    volumeName: requiredString(item.volumeName, "volumeName"),
+    backupId: nullableString(item.backupId),
+    targetServiceId: nullableString(item.targetServiceId),
+    targetVolumeName: nullableString(item.targetVolumeName),
+    bytes: nullableNumber(item.bytes),
+    checksum: nullableString(item.checksum),
+    error: nullableString(item.error),
+    createdAt: nullableNumber(item.createdAt) ?? 0,
+    completedAt: nullableNumber(item.completedAt),
+  };
+}
+
+function serviceVolumeBackupPolicy(value: unknown): ServiceVolumeBackupPolicy {
+  const item = volumeBackupRecord(value);
+  return {
+    id: requiredString(item.id, "id"),
+    serviceId: requiredString(item.serviceId, "serviceId"),
+    volumeName: requiredString(item.volumeName, "volumeName"),
+    environmentId: requiredString(item.environmentId, "environmentId"),
+    intervalMinutes: nullableNumber(item.intervalMinutes) ?? 0,
+    retainCount: nullableNumber(item.retainCount) ?? 0,
+    nextAttemptAt: nullableNumber(item.nextAttemptAt),
+    lastSkipReason: nullableString(item.lastSkipReason),
+    lastRunAt: nullableNumber(item.lastRunAt),
+    createdAt: nullableNumber(item.createdAt) ?? 0,
+    updatedAt: nullableNumber(item.updatedAt) ?? 0,
+  };
+}
+
+async function serviceVolumeBackupRequest<T>(
+  args: ParsedArgs,
+  path: string,
+  options: { method?: "GET" | "POST" | "DELETE"; body?: unknown } = {},
+): Promise<T> {
+  const url = controlUrl(args);
+  const session = await readSession(url);
+  const response = await fetch(new URL(path.replace(/^\/+/, ""), `${url.replace(/\/+$/, "")}/`), {
+    method: options.method ?? "GET",
+    headers: {
+      accept: "application/json",
+      ...(options.body === undefined ? {} : { "content-type": "application/json", "idempotency-key": crypto.randomUUID() }),
+      ...(session ? { cookie: session } : {}),
+      ...(options.method === "POST" || options.method === "DELETE" ? { origin: new URL(url).origin } : {}),
+    },
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+  if (response.status === 204) return undefined as T;
+  const result = await response.json().catch(() => null) as { error?: unknown } | T | null;
+  if (!response.ok) {
+    const message = result && typeof result === "object" && "error" in result && typeof result.error === "string"
+      ? result.error
+      : `Request failed (${response.status})`;
+    throw new KnotplaneApiError(response.status, message);
+  }
+  return result as T;
+}
+
+function printServiceVolumeBackup(value: ServiceVolumeBackupJob | ServiceVolumeBackupPolicy | { items: ServiceVolumeBackupJob[]; policies: ServiceVolumeBackupPolicy[] }, json: boolean): void {
+  if (json) {
+    process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+    return;
+  }
+  if ("items" in value) {
+    if (!value.items.length && !value.policies.length) {
+      process.stdout.write("No Service Volume backups or policies found.\n");
+      return;
+    }
+    for (const job of value.items) process.stdout.write(`${job.id}  ${job.kind}  ${job.status}  ${job.volumeName}${job.bytes === null ? "" : `  ${formatBytes(job.bytes)}`}\n`);
+    for (const policy of value.policies) process.stdout.write(`policy ${policy.id}  ${policy.volumeName}  every ${policy.intervalMinutes}m  retain ${policy.retainCount}${policy.lastSkipReason ? `  skipped: ${policy.lastSkipReason}` : ""}\n`);
+    return;
+  }
+  if ("intervalMinutes" in value) {
+    process.stdout.write(`Saved policy ${value.id} for ${value.volumeName}: every ${value.intervalMinutes}m, retain ${value.retainCount}\n`);
+    return;
+  }
+  process.stdout.write(`${value.kind === "restore" ? "Queued restore" : "Queued backup"} ${value.id} for ${value.volumeName}\n`);
+}
+
+function serviceVolumeVerification(value: unknown): { verified: true; bytes: number; checksum: string } {
+  const item = volumeBackupRecord(value);
+  if (item.verified !== true || typeof item.bytes !== "number" || !Number.isSafeInteger(item.bytes) || item.bytes < 0 || typeof item.checksum !== "string" || !item.checksum) {
+    throw new Error("Control Plane returned an invalid Service Volume verification response");
+  }
+  return { verified: true, bytes: item.bytes, checksum: item.checksum };
+}
+
+async function commandServiceVolumeBackups(args: ParsedArgs): Promise<void> {
+  assertVolumeBackupFlags(args);
+  const [action = "list", ...positionals] = args.positionals;
+  const json = hasFlag(args, "json");
+  if (action === "list") {
+    const [name] = positionals;
+    if (!name || positionals.length !== 1) serviceVolumeBackupUsage();
+    const client = await clientFor(args);
+    const service = resolveService(await client.state(), name, getFlag(args, "environment"), getFlag(args, "project"));
+    const response = volumeBackupRecord(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups?serviceId=${encodeURIComponent(service.id)}`));
+    const items = Array.isArray(response.items) ? response.items.map(serviceVolumeBackupJob) : [];
+    const policies = Array.isArray(response.policies) ? response.policies.map(serviceVolumeBackupPolicy) : [];
+    printServiceVolumeBackup({ items, policies }, json);
+    return;
+  }
+  if (action === "create") {
+    const [name] = positionals;
+    const volumeName = getFlag(args, "volume");
+    if (!name || positionals.length !== 1 || !volumeName) serviceVolumeBackupUsage();
+    const client = await clientFor(args);
+    const state = await client.state();
+    const service = resolveService(state, name, getFlag(args, "environment"), getFlag(args, "project"));
+    requireStoppedSourceServiceVolume(state, service, volumeName);
+    printServiceVolumeBackup(serviceVolumeBackupJob(await serviceVolumeBackupRequest<unknown>(args, "/service-volume-backups", { method: "POST", body: { serviceId: service.id, volumeName } })), json);
+    return;
+  }
+  if (action === "restore") {
+    const [backupId] = positionals;
+    const targetName = getFlag(args, "target-service");
+    const targetEnvironment = getFlag(args, "target-environment");
+    const targetVolumeName = getFlag(args, "volume");
+    if (!backupId || positionals.length !== 1 || !targetName || !targetEnvironment || !targetVolumeName) serviceVolumeBackupUsage();
+    const backup = serviceVolumeBackupJob(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups/${encodeURIComponent(backupId)}`));
+    if (backup.kind !== "backup" || backup.status !== "succeeded") throw new Error("Only a completed Service Volume backup can be restored");
+    const client = await clientFor(args);
+    const state = await client.state();
+    const target = resolveService(state, targetName, targetEnvironment, getFlag(args, "project"));
+    requireRestoreTargetServiceVolume(state, target, targetVolumeName, {
+      environmentId: backup.environmentId,
+      projectId: backup.projectId,
+    });
+    printServiceVolumeBackup(serviceVolumeBackupJob(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups/${encodeURIComponent(backup.id)}/restore`, { method: "POST", body: { targetServiceId: target.id, targetVolumeName } })), json);
+    return;
+  }
+  if (action === "delete") {
+    const [backupId] = positionals;
+    if (!backupId || positionals.length !== 1 || !hasFlag(args, "confirm")) {
+      throw new Error("Usage: knotplane volume-backups delete <backup-id> --confirm [--url URL]");
+    }
+    const backup = serviceVolumeBackupJob(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups/${encodeURIComponent(backupId)}`));
+    if (backup.kind !== "backup" || backup.status !== "succeeded") {
+      throw new Error("Only a completed Service Volume backup can be deleted");
+    }
+    await serviceVolumeBackupRequest<void>(args, `/service-volume-backups/${encodeURIComponent(backup.id)}`, { method: "DELETE" });
+    if (!json) process.stdout.write(`Deleted Service Volume backup ${backup.id}\n`);
+    return;
+  }
+  if (action === "verify") {
+    const [backupId] = positionals;
+    if (!backupId || positionals.length !== 1) serviceVolumeBackupUsage();
+    const backup = serviceVolumeBackupJob(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups/${encodeURIComponent(backupId)}`));
+    if (backup.kind !== "backup" || backup.status !== "succeeded") {
+      throw new Error("Only a completed Service Volume backup can be verified");
+    }
+    const verification = serviceVolumeVerification(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups/${encodeURIComponent(backup.id)}/verify`, { method: "POST", body: {} }));
+    if (json) process.stdout.write(JSON.stringify(verification, null, 2) + "\n");
+    else process.stdout.write(`Verified Service Volume backup ${backup.id} (${formatBytes(verification.bytes)}; checksum ${verification.checksum})\n`);
+    return;
+  }
+  if (action === "policy") {
+    const [policyAction = "list", value] = positionals;
+    if (policyAction === "list") {
+      if (!value || positionals.length !== 2) serviceVolumeBackupUsage();
+      const client = await clientFor(args);
+      const service = resolveService(await client.state(), value, getFlag(args, "environment"), getFlag(args, "project"));
+      const response = volumeBackupRecord(await serviceVolumeBackupRequest<unknown>(args, `/service-volume-backups?serviceId=${encodeURIComponent(service.id)}`));
+      const policies = Array.isArray(response.policies) ? response.policies.map(serviceVolumeBackupPolicy) : [];
+      printServiceVolumeBackup({ items: [], policies }, json);
+      return;
+    }
+    if (policyAction === "set") {
+      const volumeName = getFlag(args, "volume");
+      if (!value || positionals.length !== 2 || !volumeName) serviceVolumeBackupUsage();
+      const client = await clientFor(args);
+      const state = await client.state();
+      const service = resolveService(state, value, getFlag(args, "environment"), getFlag(args, "project"));
+      requireDeclaredServiceVolume(service, volumeName);
+      const intervalMinutes = numericVolumeBackupFlag(args, "interval-minutes", 5, 525_600);
+      const retainCount = numericVolumeBackupFlag(args, "retain", 1, 1_000);
+      printServiceVolumeBackup(serviceVolumeBackupPolicy(await serviceVolumeBackupRequest<unknown>(args, "/service-volume-backups/policies", { method: "POST", body: { serviceId: service.id, volumeName, intervalMinutes, retainCount } })), json);
+      return;
+    }
+    if (policyAction === "remove") {
+      if (!value || positionals.length !== 2) serviceVolumeBackupUsage();
+      await serviceVolumeBackupRequest<void>(args, `/service-volume-backups/policies/${encodeURIComponent(value)}`, { method: "DELETE" });
+      if (!json) process.stdout.write(`Removed Service Volume backup policy ${value}\n`);
+      return;
+    }
+    serviceVolumeBackupUsage();
+  }
+  serviceVolumeBackupUsage();
 }
 
 async function commandRestore(args: ParsedArgs): Promise<void> {
@@ -1609,6 +1944,12 @@ function printHelp(): void {
     "  backup <postgresql-resource> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
     "  backups [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
     "  restore <backup-id> --environment <new-environment-name> [--json] [--url URL]",
+    "  volume-backups list <service> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
+    "  volume-backups create <service> --volume <name> [--project name-or-id] [--environment name-or-id] [--json] [--url URL]",
+    "  volume-backups restore <backup-id> --target-service <service> --target-environment <name-or-id> --volume <name> [--project name-or-id] [--json] [--url URL]",
+    "  volume-backups verify <backup-id> [--json] [--url URL]",
+    "  volume-backups delete <backup-id> --confirm [--json] [--url URL]",
+    "  volume-backups policy <list|set|remove> ... (set: <service> --volume <name> --interval-minutes <n> --retain <n>) [--url URL]",
     "  platform <domain> <action> --environment <name-or-id> [--group ID] [--data JSON|--file input.json|--stdin]",
     "  rpc <plan|usage> <service-name> --environment <name-or-id> [--project name-or-id] [--data JSON]",
     "  group | grant | queue | cron | mail | template | database | document | bucket | site | snapshot | worker | session | function | workflow | actor | scale | tool | app-tool <action> --environment <name-or-id>",

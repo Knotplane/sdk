@@ -43,6 +43,88 @@ test("tracked CLI bin wrapper dispatches help", () => {
   assert.match(output, /sync --from environment --to environment \[--services api,web\] \[--resources db\]/);
 });
 
+test("Service Volume backup CLI keeps operations scoped, stopped, and free of archive details", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWrite = process.stdout.write;
+  const calls = [];
+  let output = "";
+  const state = {
+    agentOnline: true,
+    projects: [{ id: "project", name: "sample" }],
+    environments: [
+      { id: "source-env", projectId: "project", name: "staging", protected: true },
+      { id: "target-env", projectId: "project", name: "restore" },
+      { id: "protected-target-env", projectId: "project", name: "protected-target", protected: true },
+    ],
+    resources: [],
+    services: [
+      { id: "source-service", environmentId: "source-env", name: "source", volumes: [{ name: "uploads", mountPath: "/data" }], desired: "stopped", state: "stopped", containerId: null, lastError: null, operationId: null },
+      { id: "running-source-service", environmentId: "source-env", name: "running-source", volumes: [{ name: "uploads", mountPath: "/data" }], desired: "running", state: "running", containerId: null, lastError: null, operationId: null },
+      { id: "target-service", environmentId: "target-env", name: "target", volumes: [{ name: "uploads-copy", mountPath: "/data" }], desired: "stopped", state: "stopped", containerId: null, lastError: null, operationId: null },
+      { id: "readonly-target-service", environmentId: "target-env", name: "readonly-target", volumes: [{ name: "uploads-copy", mountPath: "/data", readOnly: true }], desired: "stopped", state: "stopped", containerId: null, lastError: null, operationId: null },
+      { id: "protected-target-service", environmentId: "protected-target-env", name: "protected-target", volumes: [{ name: "uploads-copy", mountPath: "/data" }], desired: "stopped", state: "stopped", containerId: null, lastError: null, operationId: null },
+    ],
+  };
+  const queued = { id: "job-create", kind: "backup", status: "queued", projectId: "project", environmentId: "source-env", serviceId: "source-service", volumeName: "uploads", backupId: null, targetServiceId: null, targetVolumeName: null, bytes: null, checksum: null, error: null, createdAt: 1, completedAt: null, archivePath: "/private/archive" };
+  // The source service may later be redeployed without its original Volume.
+  // Verify/restore must rely on immutable backup metadata, not a live source declaration.
+  const complete = { ...queued, id: "backup-complete", serviceId: "retired-service", status: "succeeded", bytes: 1024, completedAt: 2 };
+  const policy = { id: "policy", serviceId: "source-service", volumeName: "uploads", environmentId: "source-env", intervalMinutes: 60, retainCount: 3, nextAttemptAt: 3, lastSkipReason: null, lastRunAt: null, createdAt: 1, updatedAt: 1, archivePath: "/private/policy" };
+  globalThis.fetch = async (input, options = {}) => {
+    const path = new URL(String(input)).pathname;
+    calls.push({ path, method: options.method, body: options.body, headers: new Headers(options.headers) });
+    if (path.endsWith("/state")) return Response.json(state);
+    if (path.endsWith("/service-volume-backups") && options.method === "GET") return Response.json({ items: [complete], policies: [policy] });
+    if (path.endsWith("/service-volume-backups") && options.method === "POST") return Response.json(queued, { status: 202 });
+    if (path.endsWith("/service-volume-backups/backup-complete") && options.method === "GET") return Response.json(complete);
+    if (path.endsWith("/service-volume-backups/backup-complete/verify") && options.method === "POST") return Response.json({ verified: true, bytes: 1024, checksum: "checksum-metadata" });
+    if (path.endsWith("/service-volume-backups/backup-complete") && options.method === "DELETE") return Response.json({ deleted: true });
+    if (path.endsWith("/service-volume-backups/backup-complete/restore") && options.method === "POST") return Response.json({ ...queued, id: "restore-job", kind: "restore", targetServiceId: "target-service", targetVolumeName: "uploads-copy" }, { status: 202 });
+    if (path.endsWith("/service-volume-backups/policies") && options.method === "POST") return Response.json(policy);
+    if (path.endsWith("/service-volume-backups/policies/policy") && options.method === "DELETE") return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${path} ${options.method}`);
+  };
+  process.stdout.write = (value) => { output += String(value); return true; };
+  try {
+    const common = ["--project", "sample", "--environment", "staging", "--url", "http://control.test/api/v1"];
+    await main(["volume-backups", "list", "source", ...common, "--json"]);
+    await main(["volume-backups", "create", "source", "--volume", "uploads", ...common]);
+    await main(["volume-backups", "policy", "set", "source", "--volume", "uploads", "--interval-minutes", "60", "--retain", "3", ...common]);
+    await main(["volume-backups", "policy", "set", "running-source", "--volume", "uploads", "--interval-minutes", "5", "--retain", "1000", ...common]);
+    await main(["volume-backups", "verify", "backup-complete", "--url", "http://control.test/api/v1"]);
+    await main(["volume-backups", "restore", "backup-complete", "--target-service", "target", "--target-environment", "restore", "--volume", "uploads-copy", "--project", "sample", "--url", "http://control.test/api/v1"]);
+    await main(["volume-backups", "delete", "backup-complete", "--confirm", "--url", "http://control.test/api/v1"]);
+    await main(["volume-backups", "policy", "remove", "policy", "--url", "http://control.test/api/v1"]);
+    assert.deepEqual(JSON.parse(calls.find((call) => call.path.endsWith("/service-volume-backups") && call.method === "POST").body), { serviceId: "source-service", volumeName: "uploads" });
+    assert.deepEqual(JSON.parse(calls.find((call) => call.path.endsWith("/service-volume-backups/policies") && call.method === "POST").body), { serviceId: "source-service", volumeName: "uploads", intervalMinutes: 60, retainCount: 3 });
+    assert.deepEqual(JSON.parse(calls.find((call) => call.path.endsWith("/backup-complete/restore")).body), { targetServiceId: "target-service", targetVolumeName: "uploads-copy" });
+    assert.deepEqual(JSON.parse(calls.find((call) => call.path.endsWith("/backup-complete/verify")).body), {});
+    assert.equal(calls.find((call) => call.path.endsWith("/service-volume-backups") && call.method === "POST").headers.get("origin"), "http://control.test");
+    assert.doesNotMatch(output, /archivePath|private\/archive|private\/policy/);
+    await assert.rejects(() => main(["volume-backups", "restore", "backup-complete", "--target-service", "protected-target", "--target-environment", "protected-target", "--volume", "uploads-copy", "--project", "sample", "--url", "http://control.test/api/v1"]), /non-protected/);
+    await assert.rejects(() => main(["volume-backups", "restore", "backup-complete", "--target-service", "readonly-target", "--target-environment", "restore", "--volume", "uploads-copy", "--project", "sample", "--url", "http://control.test/api/v1"]), /writable/);
+    const before = calls.length;
+    await assert.rejects(() => main(["volume-backups", "restore", "backup-complete", "--target-service", "source", "--target-environment", "staging", "--volume", "uploads", "--project", "sample", "--url", "http://control.test/api/v1"]), /different environment/);
+    assert.equal(calls.slice(before).some((call) => call.path.endsWith("/restore")), false);
+    const beforePolicy = calls.length;
+    for (const flags of [
+      ["--interval-minutes", "4", "--retain", "1"],
+      ["--interval-minutes", "525601", "--retain", "1"],
+      ["--interval-minutes", "5", "--retain", "0"],
+      ["--interval-minutes", "5", "--retain", "1001"],
+    ]) {
+      await assert.rejects(() => main(["volume-backups", "policy", "set", "source", "--volume", "uploads", ...flags, ...common]), /must be an integer/);
+    }
+    assert.equal(calls.slice(beforePolicy).some((call) => call.path.endsWith("/service-volume-backups/policies") && call.method === "POST"), false, "invalid policy bounds must not reach Control");
+    const beforeDelete = calls.length;
+    await assert.rejects(() => main(["volume-backups", "delete", "backup-complete", "--url", "http://control.test/api/v1"]), /--confirm/);
+    assert.equal(calls.length, beforeDelete, "backup deletion must require explicit confirmation before any request");
+  } finally {
+    process.stdout.write = originalWrite;
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("local dev refuses remote control URLs until the user explicitly opts in", async () => {
   const directory = await mkdtemp(join(tmpdir(), "knotplane-sdk-dev-"));
   await writeFile(join(directory, "knotplane.config.json"), JSON.stringify({ name: "sample", environment: "development", services: { api: { kind: "web", image: "nginx:alpine", port: 80 } } }), "utf8");

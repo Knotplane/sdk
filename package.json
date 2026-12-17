@@ -11,11 +11,14 @@
     "typecheck": "tsc -b --pretty false && tsc --noEmit -p test/tsconfig.json --pretty false",
     "test": "npm run build && node --test test/cli.test.mjs test/config.test.mjs test/rpc.test.mjs test/rpc-routing.test.mjs",
     "test:e2e:platform-live": "npm run build && node --test test/platform-live.mjs",
+    "test:e2e:drizzle": "npm run build && node --test test/drizzle-e2e.mjs",
     "test:pack": "npm run clean && node --test test/pack.test.mjs",
     "knotplane": "node packages/cli/dist/main.js"
   },
   "devDependencies": {
     "@types/node": "^24.10.13",
+    "better-sqlite3": "^12.11.1",
+    "mysql2": "^3.27.0",
     "typescript": "^5.9.3"
   }
 }
