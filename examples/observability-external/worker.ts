@@ -7,7 +7,10 @@ export interface Env {
   KNOTPLANE_RELEASE?: string;
 }
 
-/** A Cloudflare Worker example that is independent of a Knotplane deployment. */
+/**
+ * A deployment-independent Worker. Its environment contains only the
+ * ingest-scoped key, never an owner recovery key or Control Plane session.
+ */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const errors = createObservability({
