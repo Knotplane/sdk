@@ -1,6 +1,6 @@
 {
   "name": "@knotplane/drizzle",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "license": "Apache-2.0",
   "type": "module",
   "files": ["dist"],
@@ -11,7 +11,7 @@
     "./sqlite": { "types": "./dist/sqlite.d.ts", "default": "./dist/sqlite.js" }
   },
   "dependencies": {
-    "@knotplane/sdk": "0.0.1",
+    "@knotplane/sdk": "0.0.2",
     "drizzle-orm": "^0.45.2",
     "pg": "^8.16.3"
   },

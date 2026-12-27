@@ -46,6 +46,19 @@ export type TeamInvitationInput = { email: string; role: "admin" | "developer" |
 export type TeamDetails = { members: TeamMember[]; invitations: TeamInvitation[] };
 export type TeamInvitationResult = { invitation: TeamInvitation; /** Display once; callers must not write this to config or logs. */ token: string };
 export type ServiceConsoleResult = { exitCode: number; output: string; truncated: boolean };
+/** Application-error release metadata. This management API uses the signed-in
+ * Control Plane session and is intentionally separate from ingest-only keys. */
+export type ObservabilityReleaseInput = {
+  version: string;
+  environment?: string;
+  commitSha?: string;
+  repository?: string;
+  pullNumber?: number;
+  deploymentId?: string;
+  nativeServiceId?: string;
+};
+export type ObservabilityRelease = ObservabilityReleaseInput & { id: string; projectId: string; createdAt?: number };
+export type SourceMapUploadInput = { releaseId: string; artifact: string; content: string };
 /** A short-lived, loopback-only tunnel grant. The token is never persisted by the SDK. */
 export type ServiceTunnel = { host: "127.0.0.1"; port: number; token: string; expiresAt: number; servicePort: number; protocol: "knotplane-tunnel/1" };
 
@@ -332,6 +345,21 @@ export class ControlClient {
   async exportOtlpMetrics(): Promise<{ exported: number }> {
     return this.json("/observability/metrics/export", { method: "POST", body: {}, idempotencyKey: randomUUID(), browserOrigin: true });
   }
+  /** Registers a release for an Observability project. It requires the normal
+   * project-scoped management session, never an application ingest key. */
+  async createObservabilityRelease(projectId: string, input: ObservabilityReleaseInput): Promise<ObservabilityRelease> {
+    observabilityId(projectId, "project ID");
+    validateObservabilityRelease(input);
+    return this.json(`/observability/projects/${encodeURIComponent(projectId)}/releases`, { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
+  /** Uploads one Source Map after its release exists. Source Maps remain behind
+   * authenticated management APIs and are never fetched through public ingest. */
+  async uploadObservabilitySourceMap(projectId: string, input: SourceMapUploadInput): Promise<{ id: string }> {
+    observabilityId(projectId, "project ID");
+    observabilityId(input.releaseId, "release ID");
+    if (typeof input.artifact !== "string" || !input.artifact || input.artifact.length > 2_048 || typeof input.content !== "string" || input.content.length > 5 * 1024 * 1024) throw new Error("Observability source map is invalid");
+    return this.json(`/observability/projects/${encodeURIComponent(projectId)}/source-maps`, { method: "POST", body: input, idempotencyKey: randomUUID(), browserOrigin: true });
+  }
   private async saveSessionCookie(response: Response): Promise<void> {
     const cookies = response.headers.getSetCookie?.() ?? [response.headers.get("set-cookie") ?? ""];
     const cookie = cookies.map((item) => item.match(/(?:^|,\s*)kp_session=([^;]+)/)?.[1]).find((item): item is string => Boolean(item));
@@ -612,6 +640,19 @@ function validatePlatformRoute(domain: string, action: string): void {
 function sharedVariableId(id: string): string {
   if (typeof id !== "string" || id.length === 0 || id.length > 128 || /[\u0000-\u001f\u007f]/.test(id)) throw new Error("Knotplane shared-variable scope ID is invalid");
   return encodeURIComponent(id);
+}
+
+function observabilityId(value: string, name: string): void {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new Error(`Observability ${name} is invalid`);
+}
+
+function validateObservabilityRelease(input: ObservabilityReleaseInput): void {
+  if (!input || typeof input !== "object" || typeof input.version !== "string" || !input.version || input.version.length > 256) throw new Error("Observability release version is invalid");
+  for (const [name, value, maximum] of [["environment", input.environment, 128], ["repository", input.repository, 256], ["deployment ID", input.deploymentId, 128], ["native service ID", input.nativeServiceId, 128]] as const)
+    if (value !== undefined && (typeof value !== "string" || !value || value.length > maximum)) throw new Error(`Observability release ${name} is invalid`);
+  if (input.commitSha !== undefined && !/^[a-f0-9]{40}$/i.test(input.commitSha)) throw new Error("Observability release commit SHA is invalid");
+  if (input.repository !== undefined && !githubRepositoryPattern.test(input.repository)) throw new Error("Observability release repository is invalid");
+  if (input.pullNumber !== undefined && (!Number.isSafeInteger(input.pullNumber) || input.pullNumber < 1)) throw new Error("Observability release pull number is invalid");
 }
 
 function validArgv(command: readonly string[]): boolean {

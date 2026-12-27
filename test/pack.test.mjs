@@ -21,9 +21,9 @@ test("workspace tarballs contain exports and install into a clean consumer", asy
     await mkdir(consumer);
 
     const packed = JSON.parse(runNpm(["pack", "--workspaces", "--json", "--pack-destination", tarballs], workspace));
-    assert.equal(packed.length, 6);
+    assert.equal(packed.length, 7);
     const byName = new Map(packed.map((item) => [item.name, item]));
-    for (const packageName of ["@knotplane/core", "@knotplane/rpc", "@knotplane/config", "@knotplane/sdk", "@knotplane/drizzle", "@knotplane/cli"]) {
+    for (const packageName of ["@knotplane/core", "@knotplane/rpc", "@knotplane/config", "@knotplane/sdk", "@knotplane/observability", "@knotplane/drizzle", "@knotplane/cli"]) {
       const item = byName.get(packageName);
       assert.ok(item, `missing tarball for ${packageName}`);
       assert.ok(item.files.some((file) => file.path.startsWith("dist/")), `${packageName} omits dist`);
@@ -42,6 +42,7 @@ test("workspace tarballs contain exports and install into a clean consumer", asy
       'await import("@knotplane/rpc");',
       'await import("@knotplane/config");',
       'await import("@knotplane/sdk");',
+      'await import("@knotplane/observability");',
       'await import("@knotplane/drizzle/postgres");',
       'await import("@knotplane/cli");'
     ].join("")], { cwd: consumer, encoding: "utf8" });
@@ -50,7 +51,10 @@ test("workspace tarballs contain exports and install into a clean consumer", asy
     assert.match(help, /Knotplane CLI/);
 
     const packageLock = JSON.parse(await readFile(join(consumer, "package-lock.json"), "utf8"));
-    assert.equal(packageLock.packages["node_modules/@knotplane/cli"].version, "0.0.1");
+    assert.equal(packageLock.packages["node_modules/@knotplane/sdk"].version, "0.0.2");
+    assert.equal(packageLock.packages["node_modules/@knotplane/observability"].version, "0.0.1");
+    assert.equal(packageLock.packages["node_modules/@knotplane/drizzle"].version, "0.0.2");
+    assert.equal(packageLock.packages["node_modules/@knotplane/cli"].version, "0.0.2");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
