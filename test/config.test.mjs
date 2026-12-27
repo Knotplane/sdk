@@ -326,6 +326,26 @@ test("ControlClient keeps team credentials session-only and calls owner observab
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("ControlClient registers releases and uploads source maps through a signed-in management session", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, options = {}) => {
+    calls.push({ path: new URL(String(input)).pathname, body: JSON.parse(options.body), headers: new Headers(options.headers) });
+    if (String(input).endsWith("/releases")) return Response.json({ id: "release_1", projectId: "project_1", version: "2026.12.27", commitSha: "a".repeat(40) });
+    return Response.json({ id: "map_1" });
+  };
+  try {
+    const client = new ControlClient("https://control.test/api/v1");
+    const release = await client.createObservabilityRelease("project_1", { version: "2026.12.27", commitSha: "a".repeat(40), repository: "Knotplane/core", pullNumber: 7 });
+    assert.equal(release.id, "release_1");
+    assert.deepEqual(await client.uploadObservabilitySourceMap("project_1", { releaseId: "release_1", artifact: "assets/app.js", content: "{}" }), { id: "map_1" });
+    assert.deepEqual(calls.map((call) => call.path), ["/api/v1/observability/projects/project_1/releases", "/api/v1/observability/projects/project_1/source-maps"]);
+    assert.equal(calls.every((call) => call.headers.get("origin") === "https://control.test"), true);
+    await assert.rejects(() => client.createObservabilityRelease("project_1", { version: "bad", commitSha: "short" }), /commit SHA/);
+    await assert.rejects(() => client.uploadObservabilitySourceMap("project_1", { releaseId: "release_1", artifact: "app.js", content: "x".repeat(5 * 1024 * 1024 + 1) }), /source map/);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("ControlClient uses bounded argv and short-lived grants for service diagnosis", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];

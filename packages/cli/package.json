@@ -1,6 +1,6 @@
 {
   "name": "@knotplane/cli",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "license": "Apache-2.0",
   "type": "module",
   "files": ["dist", "bin"],
@@ -10,6 +10,6 @@
   "dependencies": {
     "@knotplane/config": "0.0.1",
     "@knotplane/core": "0.0.1",
-    "@knotplane/sdk": "0.0.1"
+    "@knotplane/sdk": "0.0.2"
   }
 }

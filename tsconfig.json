@@ -5,6 +5,7 @@
     { "path": "./packages/rpc" },
     { "path": "./packages/config" },
     { "path": "./packages/sdk" },
+    { "path": "./packages/observability" },
     { "path": "./packages/drizzle" },
     { "path": "./packages/cli" }
   ]
