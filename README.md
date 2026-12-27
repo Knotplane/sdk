@@ -2,6 +2,10 @@
 
 `sdk/` は Knotplane の利用側パッケージをまとめる npm workspace です。Control Plane の実装は sibling の `../core/` に置きます。
 
+アプリケーション例外の送信には依存のない
+[`@knotplane/observability`](./docs/observability.md) を使います。受信キーは
+プロジェクトのイベント送信だけに使え、運用APIやSource Mapには使えません。
+
 ## パッケージ
 
 - `@knotplane/core` は設定、Binding、Control Plane API で共有する型

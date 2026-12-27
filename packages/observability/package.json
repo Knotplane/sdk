@@ -1,0 +1,10 @@
+{
+  "name": "@knotplane/observability",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": { "prepack": "tsc -b" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "types": "./dist/index.d.ts"
+}
